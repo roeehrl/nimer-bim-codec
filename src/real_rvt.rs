@@ -525,6 +525,22 @@ fn build_from_s1_headers(
 
     let filter_outliers = physical_headers.len() >= 10;
     let is_large_doc = headers.len() > 200;
+    let mut room_count = 0usize;
+    let mut room_near_origin = false;
+    for ph in &physical_headers {
+        if ph.cat == CAT_ROOMS {
+            room_count += 1;
+            if let Some(rbb) = ph.bbox_m {
+                if rbb[0] <= 4.0 && rbb[3] >= -4.0 && rbb[1] <= 4.0 && rbb[4] >= -4.0 {
+                    room_near_origin = true;
+                }
+            }
+        }
+    }
+    let filter_origin_sandbox = is_large_doc
+        && room_count >= 5
+        && !room_near_origin
+        && median_xy.is_some_and(|(mx, my)| mx.hypot(my) > 8.0);
     for h in physical_headers {
         let Some(mut bb) = h.bbox_m else {
             continue;
@@ -538,6 +554,7 @@ fn build_from_s1_headers(
                 }
             }
         }
+        let [rx0, ry0, rz0, rx1, ry1, _rz1] = bb;
         bb[0] -= ox;
         bb[3] -= ox;
         bb[1] -= oy;
@@ -546,16 +563,36 @@ fn build_from_s1_headers(
         let Some(kind) = category_to_kind(h.cat) else {
             continue;
         };
-        // Skip unplaced family-definition prototype records sitting at the world origin (0, 0, 0).
-        if is_large_doc
+        // Skip unplaced family-definition prototype records sitting in the origin sandbox.
+        if filter_origin_sandbox
+            && matches!(
+                kind,
+                BimElementKind::Wall
+                    | BimElementKind::CurtainWall
+                    | BimElementKind::Floor
+                    | BimElementKind::Door
+                    | BimElementKind::Window
+                    | BimElementKind::Fixture
+                    | BimElementKind::Column
+                    | BimElementKind::Beam
+            )
+        {
+            let rcx = (rx0 + rx1) * 0.5;
+            let rcy = (ry0 + ry1) * 0.5;
+            let touches_origin = rx0 <= 0.5 && rx1 >= -0.5 && ry0 <= 0.5 && ry1 >= -0.5;
+            let in_origin_sandbox = rcx.abs() <= 3.5 && rcy.abs() <= 3.5;
+            if touches_origin || in_origin_sandbox {
+                continue;
+            }
+        } else if is_large_doc
             && matches!(
                 kind,
                 BimElementKind::Door | BimElementKind::Window | BimElementKind::Fixture
             )
         {
-            let cx_o = (x0 + x1) * 0.5;
-            let cy_o = (y0 + y1) * 0.5;
-            if cx_o.abs() < 0.5 && cy_o.abs() < 0.5 && z0.abs() < 0.5 {
+            let rcx = (rx0 + rx1) * 0.5;
+            let rcy = (ry0 + ry1) * 0.5;
+            if rcx.abs() < 0.5 && rcy.abs() < 0.5 && rz0.abs() < 0.5 {
                 continue;
             }
         }
