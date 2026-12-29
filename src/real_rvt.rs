@@ -576,11 +576,9 @@ fn build_from_s1_headers(
                 let is_diagonal = dx > 0.65 && dy > 0.65;
                 let (a, b, thick) = if is_diagonal {
                     let parsed_t = parse_wall_thickness_m(&primary_name).unwrap_or(0.20);
-                    let diag_swap = blocks_by_eid
-                        .get(&h.eid)
-                        .is_some_and(|&(_, bs, be, _)| {
-                            detect_diagonal_flip(&data[bs..be], [x0, y0, x1, y1], ox, oy)
-                        });
+                    let diag_swap = blocks_by_eid.get(&h.eid).is_some_and(|&(_, bs, be, _)| {
+                        detect_diagonal_flip(&data[bs..be], [x0, y0, x1, y1], ox, oy)
+                    });
                     if diag_swap {
                         ([x0, y1], [x1, y0], parsed_t)
                     } else {
@@ -1546,7 +1544,8 @@ fn parse_wall_thickness_m(name: &str) -> Option<f64> {
         } else if !cur.is_empty() {
             if let Ok(v) = cur.parse::<f64>() {
                 let tail = &low[i..];
-                if (tail.starts_with("mm") || tail.starts_with(" mm")) && (50.0..=800.0).contains(&v)
+                if (tail.starts_with("mm") || tail.starts_with(" mm"))
+                    && (50.0..=800.0).contains(&v)
                 {
                     return Some((v / 1000.0 * 1000.0).round() / 1000.0);
                 }

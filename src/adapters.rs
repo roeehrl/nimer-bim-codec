@@ -497,9 +497,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             .map(|p| p.family_name.clone())
             .filter(|s| !s.trim().is_empty())
             .or_else(|| {
-                let p = basic_file_info
-                    .last_save_path
-                    .replace('\\', "/");
+                let p = basic_file_info.last_save_path.replace('\\', "/");
                 p.rsplit('/')
                     .next()
                     .and_then(|n| n.strip_suffix(".rfa").or_else(|| n.strip_suffix(".RFA")))
@@ -514,7 +512,10 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         let fam_kind = crate::db::classify_fixture_kind(&fam_stem, &fam_stem, &fam_cat)
             .unwrap_or_else(|| "furniture".into());
         let lvl_id = "lvl-0".to_string();
-        if !elements.iter().any(|e| matches!(e.kind, BimElementKind::Level)) {
+        if !elements
+            .iter()
+            .any(|e| matches!(e.kind, BimElementKind::Level))
+        {
             elements.push(BimElement {
                 id: lvl_id.clone(),
                 element_id: 1,
@@ -571,7 +572,11 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             formulas: BTreeMap::new(),
             solid_forms: Vec::new(),
         });
-        if stem_low.contains("door") || fam_stem.contains("דלת") || stem_low.contains("window") || fam_stem.contains("חלון") {
+        if stem_low.contains("door")
+            || fam_stem.contains("דלת")
+            || stem_low.contains("window")
+            || fam_stem.contains("חלון")
+        {
             let is_win = stem_low.contains("window") || fam_stem.contains("חלון");
             elements.push(BimElement {
                 id: "rfa-host-wall".into(),
@@ -611,8 +616,16 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                 id: "rfa-preview-opening".into(),
                 element_id: 11,
                 unique_id: "uid-rfa-preview-opening".into(),
-                kind: if is_win { BimElementKind::Window } else { BimElementKind::Door },
-                category: if is_win { "OST_Windows".into() } else { "OST_Doors".into() },
+                kind: if is_win {
+                    BimElementKind::Window
+                } else {
+                    BimElementKind::Door
+                },
+                category: if is_win {
+                    "OST_Windows".into()
+                } else {
+                    "OST_Doors".into()
+                },
                 name: fam_stem.clone(),
                 storey_id: Some(lvl_id),
                 family_symbol_id: Some(sym_id),
