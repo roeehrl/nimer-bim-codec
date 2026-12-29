@@ -377,6 +377,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
     let mut true_north_rad = 0.0f64;
     let mut report_entries = Vec::new();
 
+    let mut opaque_partition_count = 0usize;
     for path in cfbf.stream_paths() {
         if !path.starts_with("Partitions/") {
             continue;
@@ -393,6 +394,33 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             }
             family_symbols.extend(payload.family_symbols);
             elements.extend(payload.elements);
+        } else if let Some(real_part) = crate::real_rvt::decode_real_partition(
+            bytes,
+            path,
+            basic_file_info.format_year,
+            basic_file_info.is_64bit_element_ids,
+        ) {
+            family_symbols.extend(real_part.family_symbols);
+            elements.extend(real_part.elements);
+            if real_part.survey_offset_m != [0.0, 0.0, 0.0] {
+                survey_offset_m = real_part.survey_offset_m;
+            }
+            opaque_partition_count += real_part.opaque_record_count;
+            if real_part.opaque_record_count > 0 {
+                report_entries.push(FileReportEntry {
+                    code: "opaque_records_preserved".into(),
+                    severity: "info".into(),
+                    message_he: format!(
+                        "{} רשומות מערכת ב-'{path}' נשמרו ללא שינוי לצורך שמירה חוזרת בטוחה.",
+                        real_part.opaque_record_count
+                    ),
+                    message_en: format!(
+                        "{} internal/system records in '{path}' preserved verbatim for safe round-trip.",
+                        real_part.opaque_record_count
+                    ),
+                    element_id: None,
+                });
+            }
         } else {
             // Preserve unreadable partition transparently as an opaque element entry.
             let eid = 900_000u64 + (elements.len() as u64);
@@ -709,7 +737,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         detached_from_central: false,
         elem_record_width,
         total_elements: elements.len(),
-        opaque_elements: opaque_elements.len(),
+        opaque_elements: opaque_elements.len() + opaque_partition_count,
         stream_count: cfbf.stream_paths().len(),
         linked_models: linked_models.len(),
         entries: report_entries,

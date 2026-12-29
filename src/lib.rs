@@ -11,6 +11,7 @@ pub mod export;
 pub mod grep;
 pub mod metadata;
 pub mod paging;
+pub mod real_rvt;
 pub mod regen;
 pub mod schema;
 pub mod synthetic;

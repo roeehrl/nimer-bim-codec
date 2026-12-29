@@ -65,6 +65,7 @@ pub fn build_synthetic_rvt(spec: &SyntheticRvtSpec) -> BimResult<Vec<u8>> {
         file_kind: "project".into(),
         is_64bit_element_ids: spec.format_year >= 2024,
         extra_lines: vec!["SyntheticFixture: true".into()],
+        raw_prefix_hex: None,
     };
     cfbf.set_stream("BasicFileInfo", serialize_basic_file_info(&info));
 

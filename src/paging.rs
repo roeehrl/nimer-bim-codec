@@ -1,14 +1,16 @@
 //! Paged GZIP / zlib / raw-deflate stream codec with trailing CRC-32 verification.
 //!
-//! Handles both:
-//! - Framed paged containers (`NBIM` v1 framing: fixed page slices up to 65,249 bytes with
-//!   trailing little-endian CRC-32 checksums and compression flags), and
-//! - Direct GZIP (`1F 8B`), zlib (`78 01` / `78 9C` / `78 DA`), and uncompressed raw streams
-//!   encountered inside `.rvt` / `.rfa` CFBF entries.
+//! Handles:
+//! - Framed paged containers (`NPGE` v1 framing: fixed page slices up to 65,249 bytes with
+//!   trailing little-endian CRC-32 checksums),
+//! - Multi-member raw-DEFLATE streams wrapped in 10-byte GZIP headers (`1F 8B 08`) with
+//!   custom inter-member trailers/spacers (preserving untouched members bit-identically on
+//!   surgical rewrite), and
+//! - Direct GZIP (`1F 8B`), zlib (`78 01` / `78 9C` / `78 DA`), and uncompressed raw streams.
 
 use crate::error::{BimError, BimResult};
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
-use flate2::write::{GzEncoder, ZlibEncoder};
+use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
 use flate2::Compression;
 use std::io::{Read, Write};
 
@@ -22,6 +24,33 @@ pub enum StreamEncoding {
     Zlib,
     Gzip,
     PagedGzip,
+    MultiMemberDeflate,
+}
+
+/// Byte span of a single compressed member inside a multi-member `1F 8B 08` raw-DEFLATE stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeflateMemberSpan {
+    /// Offset of `1F 8B 08` header in original raw stream.
+    pub raw_start: usize,
+    /// Offset immediately after the raw DEFLATE bitstream (before any custom trailer).
+    pub raw_deflate_end: usize,
+    /// Offset immediately before the next member (or end of raw stream).
+    pub raw_end: usize,
+    /// Original 10+ byte GZIP header bytes (preserved verbatim when re-encoding).
+    pub header_len: usize,
+    /// Start offset in concatenated inflated output.
+    pub inflated_start: usize,
+    /// End offset in concatenated inflated output.
+    pub inflated_end: usize,
+}
+
+/// Decoded multi-member raw-DEFLATE stream retaining exact original member boundaries so
+/// untouched compressed blocks can be copied bit-for-bit during surgical patching.
+#[derive(Debug, Clone)]
+pub struct PagedDeflateStream {
+    pub prefix_len: usize,
+    pub members: Vec<DeflateMemberSpan>,
+    pub inflated: Vec<u8>,
 }
 
 /// Deterministic IEEE CRC-32 used for paged-stream framing checksums.
@@ -35,6 +64,200 @@ pub fn crc32_ieee(data: &[u8]) -> u32 {
         }
     }
     !crc
+}
+
+/// Parse the byte length of a GZIP (`1F 8B 08`) member header starting at `raw[pos..]`.
+pub fn gzip_header_len(raw: &[u8], pos: usize) -> Option<usize> {
+    if pos + 10 > raw.len() || raw[pos] != 0x1F || raw[pos + 1] != 0x8B || raw[pos + 2] != 0x08 {
+        return None;
+    }
+    let flg = raw[pos + 3];
+    let mut p = pos + 10;
+    if (flg & 0x04) != 0 {
+        if p + 2 > raw.len() {
+            return None;
+        }
+        let xlen = u16::from_le_bytes([raw[p], raw[p + 1]]) as usize;
+        p = p.checked_add(2 + xlen)?;
+    }
+    if (flg & 0x08) != 0 {
+        let end = raw.get(p..)?.iter().position(|&b| b == 0)?;
+        p += end + 1;
+    }
+    if (flg & 0x10) != 0 {
+        let end = raw.get(p..)?.iter().position(|&b| b == 0)?;
+        p += end + 1;
+    }
+    if (flg & 0x02) != 0 {
+        p = p.checked_add(2)?;
+    }
+    if p <= raw.len() {
+        Some(p - pos)
+    } else {
+        None
+    }
+}
+
+/// Decode a multi-member `1F 8B 08` raw-DEFLATE stream (with arbitrary leading prefix and
+/// non-standard inter-member trailers/spacers). Stops cleanly at `max_inflated` bytes so
+/// huge containers stay bounded in memory.
+pub fn decode_multi_member_deflate(raw: &[u8], max_inflated: usize) -> Option<PagedDeflateStream> {
+    let cap = max_inflated.min(MAX_INFLATED_BYTES);
+    let mut pos = 0usize;
+    let mut prefix_len: Option<usize> = None;
+    let mut members: Vec<DeflateMemberSpan> = Vec::new();
+    let mut inflated = Vec::new();
+
+    // Only treat the stream as a multi-member deflate stream if the first valid header sits
+    // inside the leading 256 bytes (covers 0B, 8B, and 44B stream prefixes).
+    let scan_limit = raw.len().min(256);
+    while pos + 10 <= raw.len() && inflated.len() < cap {
+        let search_end = if prefix_len.is_none() {
+            scan_limit
+        } else {
+            raw.len()
+        };
+        let Some(rel) = raw[pos..search_end]
+            .windows(3)
+            .position(|w| w == [0x1F, 0x8B, 0x08])
+        else {
+            break;
+        };
+        let idx = pos + rel;
+        let Some(hlen) = gzip_header_len(raw, idx) else {
+            pos = idx + 1;
+            continue;
+        };
+        let body_start = idx + hlen;
+        let mut dec = DeflateDecoder::new(&raw[body_start..]);
+        let remaining = (cap - inflated.len()) as u64;
+        let mut chunk = Vec::new();
+        let read_res = dec.by_ref().take(remaining + 1).read_to_end(&mut chunk);
+        let consumed = dec.total_in() as usize;
+        if read_res.is_ok() && !chunk.is_empty() && consumed > 0 {
+            if chunk.len() > (cap - inflated.len()) {
+                chunk.truncate(cap - inflated.len());
+            }
+            if prefix_len.is_none() {
+                prefix_len = Some(idx);
+            } else if let Some(prev) = members.last_mut() {
+                prev.raw_end = idx;
+            }
+            let inf_start = inflated.len();
+            inflated.extend_from_slice(&chunk);
+            let inf_end = inflated.len();
+            let deflate_end = (body_start + consumed).min(raw.len());
+            members.push(DeflateMemberSpan {
+                raw_start: idx,
+                raw_deflate_end: deflate_end,
+                raw_end: raw.len(),
+                header_len: hlen,
+                inflated_start: inf_start,
+                inflated_end: inf_end,
+            });
+            pos = deflate_end;
+        } else {
+            pos = idx + 1;
+        }
+    }
+
+    let prefix_len = prefix_len?;
+    if members.is_empty() {
+        return None;
+    }
+    Some(PagedDeflateStream {
+        prefix_len,
+        members,
+        inflated,
+    })
+}
+
+/// Re-encode a multi-member `1F 8B 08` raw-DEFLATE stream after applying sorted,
+/// non-overlapping byte-range edits `(start, end, replacement)` in inflated space.
+///
+/// Untouched members are copied **bit-for-bit** from `orig_raw`, preserving both their
+/// exact compressed bitstreams and any original inter-member trailers/spacers.
+pub fn reencode_multi_member_deflate(
+    orig: &PagedDeflateStream,
+    orig_raw: &[u8],
+    edits: &[(usize, usize, Vec<u8>)],
+) -> BimResult<Vec<u8>> {
+    if edits.is_empty() {
+        return Ok(orig_raw.to_vec());
+    }
+    let mut sorted = edits.to_vec();
+    sorted.sort_by_key(|(s, e, _)| (*s, *e));
+
+    let mut out = Vec::with_capacity(orig_raw.len() + 256);
+    out.extend_from_slice(&orig_raw[..orig.prefix_len]);
+
+    let mut edit_idx = 0usize;
+    for m in &orig.members {
+        let mut overlapping = Vec::new();
+        while edit_idx < sorted.len() && sorted[edit_idx].1 <= m.inflated_start {
+            edit_idx += 1;
+        }
+        let mut j = edit_idx;
+        while j < sorted.len() && sorted[j].0 < m.inflated_end {
+            overlapping.push(&sorted[j]);
+            j += 1;
+        }
+        if overlapping.is_empty() {
+            out.extend_from_slice(&orig_raw[m.raw_start..m.raw_end]);
+            continue;
+        }
+
+        // Apply edits clipped to this member's inflated window.
+        let mut patched = Vec::with_capacity(m.inflated_end - m.inflated_start + 64);
+        let mut cursor = m.inflated_start;
+        for (es, ee, repl) in overlapping {
+            let cs = (*es).max(m.inflated_start).min(m.inflated_end);
+            let ce = (*ee).max(cs).min(m.inflated_end);
+            if cs > cursor {
+                patched.extend_from_slice(&orig.inflated[cursor..cs]);
+            }
+            if *es >= m.inflated_start && *es < m.inflated_end {
+                patched.extend_from_slice(repl);
+            }
+            cursor = ce;
+        }
+        if cursor < m.inflated_end {
+            patched.extend_from_slice(&orig.inflated[cursor..m.inflated_end]);
+        }
+
+        // Preserve original GZIP header bytes and trailer spacer bytes; re-compress raw DEFLATE.
+        let header = &orig_raw[m.raw_start..m.raw_start + m.header_len];
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&patched)
+            .map_err(|e| BimError::corrupt_stream(format!("deflate encode error: {e}")))?;
+        let comp = enc
+            .finish()
+            .map_err(|e| BimError::corrupt_stream(format!("deflate finish error: {e}")))?;
+        out.extend_from_slice(header);
+        out.extend_from_slice(&comp);
+
+        let trailer_len = m.raw_end.saturating_sub(m.raw_deflate_end);
+        if trailer_len == 8 {
+            // Standard GZIP trailer: CRC-32 + ISIZE (mod 2^32)
+            let crc = crc32_ieee(&patched);
+            let isize_le = (patched.len() as u32).to_le_bytes();
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&isize_le);
+        } else if trailer_len > 0 {
+            // Preserve custom inter-member spacer bytes; update leading 8-byte trailer when present.
+            if trailer_len >= 8 {
+                let crc = crc32_ieee(&patched);
+                let isize_le = (patched.len() as u32).to_le_bytes();
+                out.extend_from_slice(&crc.to_le_bytes());
+                out.extend_from_slice(&isize_le);
+                out.extend_from_slice(&orig_raw[m.raw_deflate_end + 8..m.raw_end]);
+            } else {
+                out.extend_from_slice(&orig_raw[m.raw_deflate_end..m.raw_end]);
+            }
+        }
+    }
+
+    Ok(out)
 }
 
 /// Encode `payload` using fixed-size compressed pages (<= 65,249 bytes each) with CRC-32 trailers.
@@ -148,15 +371,18 @@ pub fn decode_paged(bytes: &[u8]) -> BimResult<Vec<u8>> {
     Ok(out)
 }
 
-/// Auto-detect and decompress a stream (framed paged, gzip, zlib, or raw fallback).
+/// Auto-detect and decompress a stream (`NPGE` paged, GZIP, multi-member raw DEFLATE, zlib, or raw).
 pub fn decode_auto(bytes: &[u8]) -> BimResult<(StreamEncoding, Vec<u8>)> {
     if bytes.len() >= 22 && &bytes[..4] == PAGED_MAGIC {
         return Ok((StreamEncoding::PagedGzip, decode_paged(bytes)?));
     }
-    if bytes.len() >= 2 && bytes[0] == 0x1F && bytes[1] == 0x8B {
+    if bytes.len() >= 10 && bytes[0] == 0x1F && bytes[1] == 0x8B && bytes[2] == 0x08 {
         if let Ok(v) = inflate_gzip(bytes) {
             return Ok((StreamEncoding::Gzip, v));
         }
+    }
+    if let Some(stream) = decode_multi_member_deflate(bytes, MAX_INFLATED_BYTES) {
+        return Ok((StreamEncoding::MultiMemberDeflate, stream.inflated));
     }
     if bytes.len() >= 2 && bytes[0] == 0x78 && matches!(bytes[1], 0x01 | 0x5E | 0x9C | 0xDA) {
         if let Ok(v) = inflate_zlib(bytes) {
@@ -166,28 +392,28 @@ pub fn decode_auto(bytes: &[u8]) -> BimResult<(StreamEncoding, Vec<u8>)> {
     Ok((StreamEncoding::Raw, bytes.to_vec()))
 }
 
-/// Scan an arbitrary binary stream (such as a third-party `Partitions/*` or `Formats/Latest`
-/// stream) and inflate any embedded GZIP or zlib chunks while preserving bounded memory.
+/// Scan an arbitrary binary stream and inflate any embedded GZIP/raw-DEFLATE or zlib chunks
+/// while preserving bounded memory.
 pub fn inflate_embedded_chunks(bytes: &[u8], max_chunks: usize) -> Vec<Vec<u8>> {
     let mut chunks = Vec::new();
     let mut total_bytes = 0usize;
     let mut i = 0usize;
     while i + 10 < bytes.len() && chunks.len() < max_chunks && total_bytes < MAX_INFLATED_BYTES / 4
     {
-        // GZIP signature: 1F 8B 08
         if bytes[i] == 0x1F && bytes[i + 1] == 0x8B && bytes[i + 2] == 0x08 {
-            let mut dec = GzDecoder::new(&bytes[i..]);
-            let mut buf = Vec::new();
-            let take = (MAX_INFLATED_BYTES / 8).min(8 * 1024 * 1024) as u64;
-            if dec.by_ref().take(take).read_to_end(&mut buf).is_ok() && buf.len() >= 8 {
-                let consumed = (bytes.len() - i).saturating_sub(dec.into_inner().len());
-                total_bytes += buf.len();
-                chunks.push(buf);
-                i += consumed.max(10);
-                continue;
+            if let Some(hlen) = gzip_header_len(bytes, i) {
+                let mut dec = DeflateDecoder::new(&bytes[i + hlen..]);
+                let mut buf = Vec::new();
+                let take = (MAX_INFLATED_BYTES / 8).min(8 * 1024 * 1024) as u64;
+                if dec.by_ref().take(take).read_to_end(&mut buf).is_ok() && buf.len() >= 8 {
+                    let consumed = hlen + dec.total_in() as usize;
+                    total_bytes += buf.len();
+                    chunks.push(buf);
+                    i += consumed.max(10);
+                    continue;
+                }
             }
         }
-        // zlib header: 78 9C / 78 DA / 78 01
         if bytes[i] == 0x78 && matches!(bytes[i + 1], 0x01 | 0x9C | 0xDA) {
             let mut dec = ZlibDecoder::new(&bytes[i..]);
             let mut buf = Vec::new();

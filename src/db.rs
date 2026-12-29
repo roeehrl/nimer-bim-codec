@@ -294,7 +294,7 @@ pub fn encode_elem_table(entries: &[ElemTableEntry], format_year: u16) -> BimRes
     encode_paged(&raw)
 }
 
-/// Detect `(record_width_bytes, is_64bit_ids)` from raw or framed `Global/ElemTable`.
+/// Detect `(record_width_bytes, is_64bit_ids)` from raw, `NELT`-framed, or real binary `Global/ElemTable`.
 pub fn detect_elem_table_layout(raw: &[u8], format_year: u16) -> (usize, bool) {
     if let Ok((_, decoded)) = decode_auto(raw) {
         if decoded.len() >= 16 && &decoded[..4] == ELEM_TABLE_MAGIC {
@@ -304,6 +304,9 @@ pub fn detect_elem_table_layout(raw: &[u8], format_year: u16) -> (usize, bool) {
                 return (rec_w, bits == 64);
             }
         }
+    }
+    if let Some((rec_w, is_64, _)) = crate::real_rvt::decode_real_elem_table(raw, format_year) {
+        return (rec_w, is_64);
     }
     if format_year >= 2024 {
         (40, true)
@@ -386,6 +389,9 @@ pub fn decode_elem_table(
         }
         return Ok((rec_w, is_64, entries));
     }
+    if let Some(real) = crate::real_rvt::decode_real_elem_table(raw, format_year) {
+        return Ok(real);
+    }
     let (w, is_64) = detect_elem_table_layout(raw, format_year);
     Ok((w, is_64, Vec::new()))
 }
@@ -398,15 +404,14 @@ pub fn encode_partition_table(entries: &[PartitionTableEntry]) -> BimResult<Vec<
 }
 
 pub fn decode_partition_table(raw: &[u8]) -> Vec<PartitionTableEntry> {
-    let Ok((_, decoded)) = decode_auto(raw) else {
-        return Vec::new();
-    };
-    if decoded.len() >= 4 && &decoded[..4] == PART_TABLE_MAGIC {
-        if let Ok(entries) = serde_json::from_slice::<Vec<PartitionTableEntry>>(&decoded[4..]) {
-            return entries;
+    if let Ok((_, decoded)) = decode_auto(raw) {
+        if decoded.len() >= 4 && &decoded[..4] == PART_TABLE_MAGIC {
+            if let Ok(entries) = serde_json::from_slice::<Vec<PartitionTableEntry>>(&decoded[4..]) {
+                return entries;
+            }
         }
     }
-    Vec::new()
+    crate::real_rvt::decode_real_partition_table(raw)
 }
 
 pub fn encode_history(entries: &[HistoryRecord]) -> BimResult<Vec<u8>> {

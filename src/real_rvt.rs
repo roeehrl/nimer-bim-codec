@@ -1,0 +1,1620 @@
+//! Real binary stream decoders and surgical patchers for `[MS-CFB]` BIM containers.
+//!
+//! Handles:
+//! - `Global/ElemTable` (`<HI` header + `28`-byte 32-bit `<=2023` and `40`-byte 64-bit `2024+` rows)
+//! - `Global/PartitionTable` (workset GUIDs and UTF-16LE names)
+//! - `Partitions/*` self-framing record streams:
+//!   - Section 1 (`ElemRecHeader` table with resync on header magic + exact 48-byte IEEE-754
+//!     `f64` world-space 3D bounding boxes in decimal feet)
+//!   - Section 2 (element bodies with ASCII/Hebrew UTF-16LE strings and `f64` measurements)
+//! - Surgical same-version binary patching directly on 48-byte bbox slots (`MoveWall`,
+//!   `MoveOpening`, `ResizeOpening`, `UpdateWall`, `EditSlab`, `SetParameter`, `DeleteElement`)
+//!   using `reencode_multi_member_deflate` so untouched compressed members and untouched CFBF
+//!   streams remain bit-for-bit identical.
+
+use crate::db::{
+    classify_fixture_kind, ft_to_m, m_to_ft, BimElement, BimElementKind, CompoundLayer,
+    ElemTableEntry, FamilySymbolRecord, PartitionTableEntry,
+};
+use crate::error::{BimError, BimResult};
+use crate::grep::{build_wall_grep, extrude_polygon_prism};
+use crate::paging::{
+    decode_multi_member_deflate, reencode_multi_member_deflate, PagedDeflateStream,
+};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Bounded per-partition inflation cap (160 MiB) so large multi-discipline containers stay safe.
+pub const MAX_PART_INFLATE: usize = 160 * 1024 * 1024;
+
+// Standard negative i32 category IDs observed in binary element headers.
+pub const CAT_WALLS: i32 = -2_000_011;
+pub const CAT_WINDOWS: i32 = -2_000_014;
+pub const CAT_DOORS: i32 = -2_000_023;
+pub const CAT_FLOORS: i32 = -2_000_032;
+pub const CAT_ROOFS: i32 = -2_000_035;
+pub const CAT_CEILINGS: i32 = -2_000_038;
+pub const CAT_FURNITURE: i32 = -2_000_080;
+pub const CAT_COLUMNS: i32 = -2_000_100;
+pub const CAT_STAIRS: i32 = -2_000_120;
+pub const CAT_RAILINGS: i32 = -2_000_126;
+pub const CAT_ROOMS: i32 = -2_000_160;
+pub const CAT_LEVELS: i32 = -2_000_240;
+pub const CAT_GRIDS: i32 = -2_000_530;
+pub const CAT_CASEWORK: i32 = -2_001_000;
+pub const CAT_PLUMBING: i32 = -2_001_160;
+pub const CAT_FRAMING: i32 = -2_001_320;
+pub const CAT_SPECIALITY: i32 = -2_001_350;
+
+/// Surgical patch instruction resolved for a real binary element.
+#[derive(Debug, Clone)]
+pub enum RealBimEdit {
+    MoveXy {
+        element_id: String,
+        dx_m: f64,
+        dy_m: f64,
+    },
+    SetSize {
+        element_id: String,
+        width_m: Option<f64>,
+        height_m: Option<f64>,
+    },
+    SetPrimaryF64 {
+        element_id: String,
+        value_m: f64,
+    },
+    Delete {
+        element_id: String,
+    },
+}
+
+/// Section 1 `ElemRecHeader` observation.
+#[derive(Debug, Clone)]
+pub struct HeaderInfo {
+    pub eid: u64,
+    pub cat: i32,
+    pub body_start: usize,
+    pub body_end: usize,
+    /// Inflated byte offset of the 48-byte `[min_x, min_y, min_z, max_x, max_y, max_z]` bbox.
+    pub bbox_off: Option<usize>,
+    /// World-space bounding box in metres `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub bbox_m: Option<[f64; 6]>,
+    /// Candidate element IDs referenced in this header (type/level/host).
+    pub refs: Vec<u64>,
+}
+
+/// Metadata about a decoded real binary `Partitions/*` record for surgical patching.
+#[derive(Debug, Clone)]
+pub struct RealRecordSpan {
+    pub element_id: u64,
+    pub category: i32,
+    pub body_start: usize,
+    pub body_end: usize,
+    pub primary_f64_off: Option<usize>,
+    pub bbox_f64_off: Option<usize>,
+    pub frame_start: usize,
+    pub frame_end: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct DecodedRealPartition {
+    pub stream_path: String,
+    pub partition_id: u32,
+    pub survey_offset_m: [f64; 3],
+    pub elements: Vec<BimElement>,
+    pub family_symbols: Vec<FamilySymbolRecord>,
+    pub opaque_record_count: usize,
+    pub spans: BTreeMap<String, RealRecordSpan>,
+}
+
+/// Decode real binary `Global/ElemTable` (`<HI` header + `28B` or `40B` rows).
+pub fn decode_real_elem_table(
+    raw: &[u8],
+    format_year: u16,
+) -> Option<(usize, bool, Vec<ElemTableEntry>)> {
+    let stream = decode_multi_member_deflate(raw, 64 * 1024 * 1024)?;
+    let data = &stream.inflated;
+    if data.len() < 6 {
+        return None;
+    }
+    let _schema_tag = u16::from_le_bytes([data[0], data[1]]);
+    let count = u32::from_le_bytes([data[2], data[3], data[4], data[5]]) as usize;
+    if count == 0 || count > 2_000_000 {
+        return None;
+    }
+    let rem = data.len() - 6;
+    let rec_w = if rem >= count * 40 && rem < count * 44 {
+        40
+    } else if rem >= count * 28 && rem < count * 32 {
+        28
+    } else if format_year >= 2024 && rem >= count * 40 {
+        40
+    } else if rem >= count * 28 {
+        28
+    } else {
+        return None;
+    };
+    let is_64 = rec_w == 40;
+    let mut entries = Vec::with_capacity(count.min(250_000));
+    let mut off = 6usize;
+    for _ in 0..count {
+        if off + rec_w > data.len() {
+            break;
+        }
+        let b = &data[off..off + rec_w];
+        let entry = if is_64 {
+            let id = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let flags = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+            let episode = u32::from_le_bytes([b[16], b[17], b[18], b[19]]);
+            let part = u32::from_le_bytes([b[20], b[21], b[22], b[23]]);
+            ElemTableEntry {
+                element_id: id,
+                partition_id: part,
+                episode,
+                flags,
+                bbox_ft: [0.0; 6],
+            }
+        } else {
+            let id = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64;
+            let part = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+            let episode = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+            let flags = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+            ElemTableEntry {
+                element_id: id,
+                partition_id: part,
+                episode,
+                flags,
+                bbox_ft: [0.0; 6],
+            }
+        };
+        entries.push(entry);
+        off += rec_w;
+    }
+    Some((rec_w, is_64, entries))
+}
+
+/// Decode real binary `Global/PartitionTable` (`<HI` header + workset GUIDs + UTF-16LE names).
+pub fn decode_real_partition_table(raw: &[u8]) -> Vec<PartitionTableEntry> {
+    let Some(stream) = decode_multi_member_deflate(raw, 4 * 1024 * 1024) else {
+        return Vec::new();
+    };
+    let data = &stream.inflated;
+    if data.len() < 8 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([data[2], data[3], data[4], data[5]]) as usize;
+    let names = extract_utf16_strings(data, 2, 80);
+    let n = count.max(1).min(names.len().max(1)).min(128);
+    let mut out = Vec::with_capacity(n);
+    for (idx, (_off, name)) in names.into_iter().take(n).enumerate() {
+        out.push(PartitionTableEntry {
+            partition_id: idx as u32,
+            stream_name: format!("Partitions/{idx}"),
+            element_count: 0,
+            is_opaque: name.is_empty(),
+        });
+    }
+    if out.is_empty() && count > 0 {
+        out.push(PartitionTableEntry {
+            partition_id: 0,
+            stream_name: "Partitions/0".into(),
+            element_count: 0,
+            is_opaque: false,
+        });
+    }
+    out
+}
+
+/// Decode a real binary `Partitions/*` stream into structured `BimElement`s and record spans.
+pub fn decode_real_partition(
+    raw: &[u8],
+    stream_path: &str,
+    format_year: u16,
+    is_64bit: bool,
+) -> Option<DecodedRealPartition> {
+    let stream = decode_multi_member_deflate(raw, MAX_PART_INFLATE)?;
+    let data = &stream.inflated;
+    if data.len() < 32 {
+        return None;
+    }
+
+    let partition_id = stream_path
+        .rsplit('/')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    // 1. Parse Section 1 (`ElemRecHeader`) with resync on header magic + 48B 3D world BBoxes.
+    let (headers, s1_end) = scan_section1_headers(data, is_64bit);
+    let has_s1_headers = headers.len() >= 4;
+
+    // 2. Walk self-framed `[eid][hash][rlen][body][rlen]` blocks in Section 2.
+    let block_start = if has_s1_headers {
+        s1_end.min(data.len())
+    } else {
+        0
+    };
+    let blocks = walk_framed_blocks(data, block_start, is_64bit);
+    if blocks.is_empty() && headers.is_empty() {
+        return None;
+    }
+
+    if has_s1_headers {
+        return build_from_s1_headers(
+            data,
+            stream_path,
+            partition_id,
+            format_year,
+            is_64bit,
+            &headers,
+            &blocks,
+        );
+    }
+
+    build_from_direct_blocks(data, stream_path, partition_id, format_year, &blocks)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_from_s1_headers(
+    data: &[u8],
+    stream_path: &str,
+    partition_id: u32,
+    format_year: u16,
+    is_64bit: bool,
+    headers: &[HeaderInfo],
+    blocks: &[(u64, usize, usize, usize, usize)],
+) -> Option<DecodedRealPartition> {
+    // Index Section 2 body blocks by element id for O(1) lookup.
+    let mut blocks_by_eid: BTreeMap<u64, (usize, usize, usize, usize)> = BTreeMap::new();
+    let mut labels_by_eid: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+    for &(eid, fstart, bstart, bend, fend) in blocks {
+        blocks_by_eid
+            .entry(eid)
+            .or_insert((fstart, bstart, bend, fend));
+        let lbls = extract_clean_labels(&data[bstart..bend]);
+        if !lbls.is_empty() {
+            labels_by_eid.entry(eid).or_insert(lbls);
+        }
+    }
+
+    // Collect non-bbox architectural headers as family/type catalog definitions (including Hebrew names).
+    let mut family_symbols: Vec<FamilySymbolRecord> = Vec::new();
+    let mut levels: Vec<(u64, String, f64, Option<usize>)> = Vec::new();
+    let mut physical_headers: Vec<&HeaderInfo> = Vec::new();
+    let mut opaque_count = 0usize;
+
+    for h in headers {
+        let Some(kind) = category_to_kind(h.cat) else {
+            opaque_count += 1;
+            continue;
+        };
+        if matches!(kind, BimElementKind::Level) {
+            let lbl = resolve_labels(h, &labels_by_eid)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| format!("Level {}", levels.len() + 1));
+            let (f64_off, elev_ft) = blocks_by_eid
+                .get(&h.eid)
+                .map(|&(_, bs, be, _)| extract_level_elevation_ft(&data[bs..be], bs))
+                .unwrap_or((None, (levels.len() as f64) * 10.0));
+            let _ = f64_off;
+            levels.push((h.eid, lbl, ft_to_m(elev_ft), f64_off));
+            continue;
+        }
+        if let Some(_bb) = h.bbox_m {
+            physical_headers.push(h);
+        } else {
+            // Type / family symbol entry (no placed 3D world bbox).
+            let lbls = resolve_labels(h, &labels_by_eid);
+            if let Some(tname) = lbls.first() {
+                if family_symbols.len() < 512 {
+                    family_symbols.push(FamilySymbolRecord {
+                        id: format!("sym-{}", h.eid),
+                        family_name: lbls
+                            .get(1)
+                            .cloned()
+                            .unwrap_or_else(|| category_name(h.cat).into()),
+                        type_name: tname.clone(),
+                        category: category_name(h.cat).into(),
+                        fixture_kind: classify_fixture_kind(
+                            lbls.get(1).map(|s| s.as_str()).unwrap_or(""),
+                            tname,
+                            category_name(h.cat),
+                        ),
+                        width_m: parse_dim_from_name_m(tname),
+                        height_m: None,
+                        depth_m: None,
+                        formulas: BTreeMap::new(),
+                        solid_forms: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+
+    // Compute survey offset only if the building sits far (> 500 m) from origin.
+    let mut survey_offset_m = [0.0f64; 3];
+    if !physical_headers.is_empty() {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for h in &physical_headers {
+            if let Some(bb) = h.bbox_m {
+                min_x = min_x.min(bb[0]);
+                min_y = min_y.min(bb[1]);
+                max_x = max_x.max(bb[3]);
+                max_y = max_y.max(bb[4]);
+            }
+        }
+        if min_x.is_finite() {
+            let cx = (min_x + max_x) * 0.5;
+            let cy = (min_y + max_y) * 0.5;
+            if cx.hypot(cy) > 500.0 {
+                survey_offset_m = [cx, cy, 0.0];
+            }
+        }
+    }
+
+    // Deduplicate levels cleanly and supplement from physical wall/room base_z clusters if missing.
+    levels.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    let mut elements = Vec::new();
+    let mut spans: BTreeMap<String, RealRecordSpan> = BTreeMap::new();
+    let mut storey_elevs: Vec<(String, f64)> = Vec::new();
+
+    for (eid, name, elev_m, f64_off) in &levels {
+        let id = format!("bim-{partition_id}-{eid}");
+        let mut el = make_base_elem(
+            id.clone(),
+            *eid,
+            format_year,
+            partition_id,
+            BimElementKind::Level,
+            "OST_Levels",
+            name.clone(),
+        );
+        el.elevation_m = Some(*elev_m);
+        el.parameters
+            .insert("elevation_m".into(), serde_json::json!(elev_m));
+        el.parameters
+            .insert("bim_partition".into(), serde_json::json!(stream_path));
+        if let Some(&(fs, bs, be, fe)) = blocks_by_eid.get(eid) {
+            spans.insert(
+                id.clone(),
+                RealRecordSpan {
+                    element_id: *eid,
+                    category: CAT_LEVELS,
+                    body_start: bs,
+                    body_end: be,
+                    primary_f64_off: *f64_off,
+                    bbox_f64_off: None,
+                    frame_start: fs,
+                    frame_end: fe,
+                },
+            );
+        }
+        storey_elevs.push((id, *elev_m));
+        elements.push(el);
+    }
+
+    // Ensure at least one level exists; derive additional storeys from distinct wall/room base_z clusters.
+    if storey_elevs.is_empty() {
+        let mut z_clusters: Vec<f64> = Vec::new();
+        for h in &physical_headers {
+            if matches!(h.cat, CAT_WALLS | CAT_ROOMS | CAT_DOORS | CAT_WINDOWS) {
+                if let Some(bb) = h.bbox_m {
+                    let z0 = (bb[2] * 2.0).round() / 2.0; // 0.5m bins
+                    if (-20.0..=120.0).contains(&z0)
+                        && z_clusters
+                            .iter()
+                            .all(|&existing| (existing - z0).abs() > 1.8)
+                    {
+                        z_clusters.push(z0);
+                    }
+                }
+            }
+        }
+        z_clusters.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if z_clusters.is_empty() {
+            z_clusters.push(0.0);
+        }
+        for (idx, z) in z_clusters.into_iter().take(12).enumerate() {
+            let lvl_id = format!("bim-{partition_id}-level-{idx}");
+            let mut el = make_base_elem(
+                lvl_id.clone(),
+                (idx as u64) + 1,
+                format_year,
+                partition_id,
+                BimElementKind::Level,
+                "OST_Levels",
+                if idx == 0 {
+                    "Level 1".into()
+                } else {
+                    format!("Level {}", idx + 1)
+                },
+            );
+            el.elevation_m = Some(z);
+            storey_elevs.push((lvl_id, z));
+            elements.push(el);
+        }
+    }
+
+    // Emit physical placed elements with true world-space coordinates.
+    let mut wall_bboxes: Vec<(String, String, [f64; 4])> = Vec::new();
+    let ox = survey_offset_m[0];
+    let oy = survey_offset_m[1];
+
+    for h in physical_headers {
+        let Some(mut bb) = h.bbox_m else {
+            continue;
+        };
+        bb[0] -= ox;
+        bb[3] -= ox;
+        bb[1] -= oy;
+        bb[4] -= oy;
+        let [x0, y0, z0, x1, y1, z1] = bb;
+        let Some(kind) = category_to_kind(h.cat) else {
+            continue;
+        };
+        let id = format!("bim-{partition_id}-{eid}", eid = h.eid);
+        let lbls = resolve_labels(h, &labels_by_eid);
+        let primary_name = lbls
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_kind_label(&kind, h.eid));
+        let fam_name = lbls.get(1).cloned().or_else(|| {
+            if matches!(
+                kind,
+                BimElementKind::Door | BimElementKind::Window | BimElementKind::Fixture
+            ) {
+                lbls.first().cloned()
+            } else {
+                None
+            }
+        });
+
+        let (storey_id, level_elev) = nearest_storey(&storey_elevs, z0);
+        let mut el = make_base_elem(
+            id.clone(),
+            h.eid,
+            format_year,
+            partition_id,
+            kind.clone(),
+            category_name(h.cat),
+            primary_name.clone(),
+        );
+        el.storey_id = Some(storey_id.clone());
+        el.family_name = fam_name.clone();
+        el.type_name = Some(primary_name.clone());
+
+        let low = primary_name.to_ascii_lowercase();
+        let is_mamad = primary_name.contains("ממ\"ד")
+            || primary_name.contains("ממד")
+            || primary_name.contains("מרחב מוגן")
+            || low.contains("mamad")
+            || low.contains("shelter");
+
+        let dx = (x1 - x0).max(0.05);
+        let dy = (y1 - y0).max(0.05);
+        let dz = (z1 - z0).max(0.05);
+
+        match kind {
+            BimElementKind::Wall | BimElementKind::CurtainWall => {
+                let (a, b, thick) = if dx >= dy {
+                    let cy = (y0 + y1) * 0.5;
+                    ([x0, cy], [x1, cy], dy.clamp(0.05, 1.20))
+                } else {
+                    let cx = (x0 + x1) * 0.5;
+                    ([cx, y0], [cx, y1], dx.clamp(0.05, 1.20))
+                };
+                let height = dz.clamp(0.30, 25.0);
+                el.line_xy = vec![a, b];
+                el.thickness_m = Some(thick);
+                el.height_m = Some(height);
+                el.elevation_m = Some((z0 - level_elev).max(-2.0));
+                el.structural_role = Some(if is_mamad {
+                    "shelter".into()
+                } else if thick >= 0.22
+                    || low.contains("exterior")
+                    || low.contains("concrete")
+                    || primary_name.contains("חוץ")
+                    || primary_name.contains("בטון")
+                {
+                    "load_bearing".into()
+                } else {
+                    "partition".into()
+                });
+                el.is_external = low.contains("exterior") || primary_name.contains("חוץ");
+                el.layers = vec![CompoundLayer {
+                    name: if is_mamad {
+                        "Reinforced Concrete".into()
+                    } else {
+                        "Core".into()
+                    },
+                    material: if is_mamad {
+                        "concrete".into()
+                    } else {
+                        "plaster".into()
+                    },
+                    thickness_m: thick,
+                    is_core: true,
+                    function: "structure".into(),
+                }];
+                el.grep = Some(build_wall_grep(
+                    a,
+                    b,
+                    thick,
+                    z0,
+                    height,
+                    Vec::new(),
+                    if is_mamad {
+                        "shelter_concrete"
+                    } else {
+                        "plaster"
+                    },
+                ));
+                wall_bboxes.push((id.clone(), storey_id.clone(), [x0, y0, x1, y1]));
+            }
+            BimElementKind::Door | BimElementKind::Window => {
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                let w = dx.max(dy).clamp(0.35, 6.0);
+                let h_m = dz.clamp(0.35, 5.0);
+                let sill = (z0 - level_elev).max(0.0);
+                el.line_xy = vec![[cx, cy]];
+                el.width_m = Some(w);
+                el.height_m = Some(h_m);
+                el.sill_m = Some(sill);
+                el.rotation_rad = Some(if dy > dx {
+                    std::f64::consts::FRAC_PI_2
+                } else {
+                    0.0
+                });
+                // Match host wall by XY overlap on same storey.
+                el.host_id = wall_bboxes
+                    .iter()
+                    .find(|(_, sid, wb)| {
+                        sid == &storey_id
+                            && cx >= wb[0] - 0.45
+                            && cx <= wb[2] + 0.45
+                            && cy >= wb[1] - 0.45
+                            && cy <= wb[3] + 0.45
+                    })
+                    .map(|(wid, _, _)| wid.clone());
+            }
+            BimElementKind::Floor | BimElementKind::Ceiling | BimElementKind::Roof => {
+                let poly = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                let thick = dz.clamp(0.10, 0.80);
+                el.polygon_xy = poly.clone();
+                el.thickness_m = Some(thick);
+                el.elevation_m = Some(z0 - level_elev);
+                el.grep = Some(extrude_polygon_prism(&poly, z0, z0 + thick, "concrete"));
+            }
+            BimElementKind::Room => {
+                let poly = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                el.polygon_xy = poly;
+                el.height_m = Some(dz.clamp(2.0, 10.0));
+                if is_mamad {
+                    el.parameters
+                        .insert("is_mamad".into(), serde_json::json!(true));
+                }
+            }
+            BimElementKind::Stair => {
+                let poly = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                el.polygon_xy = poly;
+                el.width_m = Some(dx.min(dy).clamp(0.8, 3.0));
+                el.height_m = Some(dz.clamp(1.0, 12.0));
+                el.riser_count = Some(((dz / 0.175).round() as u32).clamp(6, 40));
+                el.tread_depth_m = Some(0.28);
+            }
+            BimElementKind::Railing => {
+                let (a, b) = if dx >= dy {
+                    ([x0, (y0 + y1) * 0.5], [x1, (y0 + y1) * 0.5])
+                } else {
+                    ([(x0 + x1) * 0.5, y0], [(x0 + x1) * 0.5, y1])
+                };
+                el.line_xy = vec![a, b];
+                el.height_m = Some(dz.clamp(0.85, 1.50));
+            }
+            BimElementKind::Fixture | BimElementKind::Column | BimElementKind::Beam => {
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                let fkind = classify_fixture_kind(
+                    fam_name.as_deref().unwrap_or(""),
+                    &primary_name,
+                    &el.category,
+                )
+                .unwrap_or_else(|| {
+                    if matches!(kind, BimElementKind::Column) {
+                        "column".into()
+                    } else if matches!(kind, BimElementKind::Beam) {
+                        "beam".into()
+                    } else {
+                        "furniture".into()
+                    }
+                });
+                let w = dx.clamp(0.15, 12.0);
+                let d = dy.clamp(0.15, 12.0);
+                let h_m = dz.clamp(0.15, 8.0);
+                el.kind = BimElementKind::Fixture;
+                el.fixture_kind = Some(fkind);
+                el.line_xy = vec![[cx, cy]];
+                el.width_m = Some(w);
+                el.depth_m = Some(d);
+                el.height_m = Some(h_m);
+                el.sill_m = Some((z0 - level_elev).max(0.0));
+                el.rotation_rad = Some(0.0);
+                let poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+                el.grep = Some(extrude_polygon_prism(&poly, z0, z1, "wood"));
+            }
+            _ => continue,
+        }
+
+        el.parameters
+            .insert("bim_category_id".into(), serde_json::json!(h.cat));
+        el.parameters
+            .insert("bim_partition".into(), serde_json::json!(stream_path));
+
+        let (fs, bs, be, fe) = blocks_by_eid.get(&h.eid).copied().unwrap_or((
+            h.body_start,
+            h.body_start,
+            h.body_end,
+            h.body_end,
+        ));
+        let p_f64 = if bs < be && be <= data.len() {
+            extract_first_f64_off(&data[bs..be], bs)
+        } else {
+            None
+        };
+        let _ = is_64bit;
+        spans.insert(
+            id.clone(),
+            RealRecordSpan {
+                element_id: h.eid,
+                category: h.cat,
+                body_start: bs,
+                body_end: be,
+                primary_f64_off: p_f64,
+                bbox_f64_off: h.bbox_off,
+                frame_start: fs,
+                frame_end: fe,
+            },
+        );
+        elements.push(el);
+        if elements.len() >= 1_500 {
+            break;
+        }
+    }
+
+    // Second pass: assign host walls for doors/windows created before their host wall appeared.
+    let wall_boxes_final: Vec<(String, String, [f64; 4])> = elements
+        .iter()
+        .filter(|e| {
+            matches!(e.kind, BimElementKind::Wall | BimElementKind::CurtainWall)
+                && e.line_xy.len() >= 2
+        })
+        .map(|w| {
+            let half_t = w.thickness_m.unwrap_or(0.20) * 0.5;
+            let [a, b] = [w.line_xy[0], w.line_xy[1]];
+            (
+                w.id.clone(),
+                w.storey_id.clone().unwrap_or_default(),
+                [
+                    a[0].min(b[0]) - half_t,
+                    a[1].min(b[1]) - half_t,
+                    a[0].max(b[0]) + half_t,
+                    a[1].max(b[1]) + half_t,
+                ],
+            )
+        })
+        .collect();
+    for el in &mut elements {
+        if matches!(el.kind, BimElementKind::Door | BimElementKind::Window) && el.host_id.is_none()
+        {
+            if let Some(pt) = el.line_xy.first() {
+                let sid = el.storey_id.as_deref().unwrap_or("");
+                el.host_id = wall_boxes_final
+                    .iter()
+                    .find(|(_, wsid, wb)| {
+                        wsid == sid
+                            && pt[0] >= wb[0] - 0.55
+                            && pt[0] <= wb[2] + 0.55
+                            && pt[1] >= wb[1] - 0.55
+                            && pt[1] <= wb[3] + 0.55
+                    })
+                    .map(|(wid, _, _)| wid.clone());
+            }
+        }
+    }
+
+    Some(DecodedRealPartition {
+        stream_path: stream_path.to_string(),
+        partition_id,
+        survey_offset_m,
+        elements,
+        family_symbols,
+        opaque_record_count: opaque_count,
+        spans,
+    })
+}
+
+/// Fallback parser for minimal synthetic direct-body fixtures (no Section 1 `ElemRecHeader` table).
+fn build_from_direct_blocks(
+    data: &[u8],
+    stream_path: &str,
+    partition_id: u32,
+    format_year: u16,
+    blocks: &[(u64, usize, usize, usize, usize)],
+) -> Option<DecodedRealPartition> {
+    let mut elements = Vec::new();
+    let mut spans = BTreeMap::new();
+    let mut seen_ids = BTreeSet::new();
+    let mut opaque_count = 0usize;
+    let mut first_lvl: Option<String> = None;
+
+    for &(eid, fstart, bstart, bend, fend) in blocks {
+        let body = &data[bstart..bend];
+        let Some(cat) = detect_direct_cat(body) else {
+            opaque_count += 1;
+            continue;
+        };
+        let Some(kind) = category_to_kind(cat) else {
+            opaque_count += 1;
+            continue;
+        };
+        let id = format!("bim-{partition_id}-{eid}");
+        if !seen_ids.insert(id.clone()) {
+            continue;
+        }
+        let strs = extract_clean_labels(body);
+        let primary_name = strs
+            .first()
+            .cloned()
+            .unwrap_or_else(|| default_kind_label(&kind, eid));
+        let (p_f64, dbls) = extract_architectural_doubles(body, bstart);
+
+        let mut el = make_base_elem(
+            id.clone(),
+            eid,
+            format_year,
+            partition_id,
+            kind.clone(),
+            category_name(cat),
+            primary_name.clone(),
+        );
+        let is_mamad = primary_name.contains("ממ\"ד")
+            || primary_name.contains("ממד")
+            || primary_name.contains("מרחב מוגן");
+
+        match kind {
+            BimElementKind::Level => {
+                let elev_m = ft_to_m(dbls.first().copied().unwrap_or(0.0));
+                el.elevation_m = Some(elev_m);
+                if first_lvl.is_none() {
+                    first_lvl = Some(id.clone());
+                }
+            }
+            BimElementKind::Wall | BimElementKind::CurtainWall => {
+                let a = if dbls.len() >= 2 {
+                    [ft_to_m(dbls[0]), ft_to_m(dbls[1])]
+                } else {
+                    [0.0, 0.0]
+                };
+                let b = if dbls.len() >= 4 {
+                    [ft_to_m(dbls[2]), ft_to_m(dbls[3])]
+                } else {
+                    [a[0] + 4.0, a[1]]
+                };
+                let thick = if is_mamad { 0.25 } else { 0.20 };
+                el.line_xy = vec![a, b];
+                el.thickness_m = Some(thick);
+                el.height_m = Some(2.85);
+                el.structural_role = Some(if is_mamad { "shelter" } else { "partition" }.into());
+                el.grep = Some(build_wall_grep(
+                    a,
+                    b,
+                    thick,
+                    0.0,
+                    2.85,
+                    Vec::new(),
+                    if is_mamad {
+                        "shelter_concrete"
+                    } else {
+                        "plaster"
+                    },
+                ));
+                el.storey_id = first_lvl.clone();
+            }
+            _ => {
+                el.storey_id = first_lvl.clone();
+            }
+        }
+        el.parameters
+            .insert("bim_partition".into(), serde_json::json!(stream_path));
+        spans.insert(
+            id.clone(),
+            RealRecordSpan {
+                element_id: eid,
+                category: cat,
+                body_start: bstart,
+                body_end: bend,
+                primary_f64_off: p_f64,
+                bbox_f64_off: None,
+                frame_start: fstart,
+                frame_end: fend,
+            },
+        );
+        elements.push(el);
+    }
+
+    if elements.is_empty() {
+        return None;
+    }
+    Some(DecodedRealPartition {
+        stream_path: stream_path.to_string(),
+        partition_id,
+        survey_offset_m: [0.0; 3],
+        elements,
+        family_symbols: Vec::new(),
+        opaque_record_count: opaque_count,
+        spans,
+    })
+}
+
+/// Apply surgical edits directly onto a real binary `Partitions/*` compressed stream.
+///
+/// Updates ONLY the bytes overlapping edited element slices (via `reencode_multi_member_deflate`)
+/// so every untouched compressed member inside the partition remains bit-for-bit identical.
+pub fn patch_real_partition_stream(
+    raw: &[u8],
+    stream_path: &str,
+    format_year: u16,
+    is_64bit: bool,
+    ops: &[RealBimEdit],
+) -> BimResult<Option<(Vec<u8>, usize)>> {
+    let Some(paged): Option<PagedDeflateStream> =
+        decode_multi_member_deflate(raw, MAX_PART_INFLATE)
+    else {
+        return Ok(None);
+    };
+    let Some(decoded) = decode_real_partition(raw, stream_path, format_year, is_64bit) else {
+        return Ok(None);
+    };
+
+    let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut applied = 0usize;
+
+    for edit in ops {
+        match edit {
+            RealBimEdit::MoveXy {
+                element_id,
+                dx_m,
+                dy_m,
+            } => {
+                if let Some(span) = decoded.spans.get(element_id) {
+                    if let Some(boff) = span.bbox_f64_off {
+                        if boff + 48 <= paged.inflated.len() {
+                            let mut cur = read_bbox_ft(&paged.inflated, boff);
+                            let dx_ft = m_to_ft(*dx_m);
+                            let dy_ft = m_to_ft(*dy_m);
+                            cur[0] += dx_ft;
+                            cur[3] += dx_ft;
+                            cur[1] += dy_ft;
+                            cur[4] += dy_ft;
+                            edits.push((boff, boff + 48, write_bbox_ft(&cur)));
+                            applied += 1;
+                        }
+                    } else if let Some(off) = span.primary_f64_off {
+                        if off + 8 <= paged.inflated.len() {
+                            let old_ft = read_f64_le(&paged.inflated, off);
+                            edits.push((
+                                off,
+                                off + 8,
+                                (old_ft + m_to_ft(*dx_m)).to_le_bytes().to_vec(),
+                            ));
+                            applied += 1;
+                        }
+                    }
+                }
+            }
+            RealBimEdit::SetSize {
+                element_id,
+                width_m,
+                height_m,
+            } => {
+                if let Some(span) = decoded.spans.get(element_id) {
+                    if let Some(boff) = span.bbox_f64_off {
+                        if boff + 48 <= paged.inflated.len() {
+                            let mut cur = read_bbox_ft(&paged.inflated, boff);
+                            if let Some(w_m) = width_m {
+                                let w_ft = m_to_ft(*w_m);
+                                let dx = cur[3] - cur[0];
+                                let dy = cur[4] - cur[1];
+                                if dx >= dy {
+                                    let cx = (cur[0] + cur[3]) * 0.5;
+                                    cur[0] = cx - w_ft * 0.5;
+                                    cur[3] = cx + w_ft * 0.5;
+                                } else {
+                                    let cy = (cur[1] + cur[4]) * 0.5;
+                                    cur[1] = cy - w_ft * 0.5;
+                                    cur[4] = cy + w_ft * 0.5;
+                                }
+                            }
+                            if let Some(h_m) = height_m {
+                                cur[5] = cur[2] + m_to_ft(*h_m);
+                            }
+                            edits.push((boff, boff + 48, write_bbox_ft(&cur)));
+                            applied += 1;
+                        }
+                    } else if let Some(off) = span.primary_f64_off {
+                        if let Some(val) = height_m.or(*width_m) {
+                            if off + 8 <= paged.inflated.len() {
+                                edits.push((off, off + 8, m_to_ft(val).to_le_bytes().to_vec()));
+                                applied += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            RealBimEdit::SetPrimaryF64 {
+                element_id,
+                value_m,
+            } => {
+                if let Some(span) = decoded.spans.get(element_id) {
+                    if let Some(boff) = span.bbox_f64_off {
+                        if boff + 48 <= paged.inflated.len() {
+                            let mut cur = read_bbox_ft(&paged.inflated, boff);
+                            cur[5] = cur[2] + m_to_ft(*value_m);
+                            edits.push((boff, boff + 48, write_bbox_ft(&cur)));
+                            applied += 1;
+                        }
+                    } else if let Some(off) = span.primary_f64_off {
+                        if off + 8 <= paged.inflated.len() {
+                            edits.push((off, off + 8, m_to_ft(*value_m).to_le_bytes().to_vec()));
+                            applied += 1;
+                        }
+                    } else {
+                        return Err(BimError::corrupt_stream(format!(
+                            "Element '{element_id}' does not expose a writable f64 slot in '{stream_path}'"
+                        )));
+                    }
+                }
+            }
+            RealBimEdit::Delete { element_id } => {
+                if let Some(span) = decoded.spans.get(element_id) {
+                    if span.body_end > span.body_start && span.body_end <= paged.inflated.len() {
+                        edits.push((
+                            span.body_start,
+                            span.body_end,
+                            vec![0u8; span.body_end - span.body_start],
+                        ));
+                        applied += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if edits.is_empty() {
+        return Ok(None);
+    }
+
+    let patched = reencode_multi_member_deflate(&paged, raw, &edits)?;
+    Ok(Some((patched, applied)))
+}
+
+/// Walk Section 1 `ElemRecHeader` entries with resync on the constant record magic word.
+fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize) {
+    let mut out = Vec::new();
+    let id_sz = if is_64bit { 8 } else { 4 };
+    if data.len() < id_sz + 18 {
+        return (out, 0);
+    }
+    let first_rlen = u32::from_le_bytes([
+        data[id_sz],
+        data[id_sz + 1],
+        data[id_sz + 2],
+        data[id_sz + 3],
+    ]) as usize;
+    if !(16..=65_536).contains(&first_rlen) || id_sz + 4 + first_rlen > data.len() {
+        return (out, 0);
+    }
+    let hdr_magic = [
+        data[id_sz + 4],
+        data[id_sz + 5],
+        data[id_sz + 6],
+        data[id_sz + 7],
+    ];
+    // Confirm this really is a Section 1 header magic (2-byte tag + 0x0000).
+    if hdr_magic[2] != 0 || hdr_magic[3] != 0 || (hdr_magic[0] == 0 && hdr_magic[1] == 0) {
+        return (out, 0);
+    }
+
+    let mut pos = 0usize;
+    let mut last_good_end = 0usize;
+    while pos + id_sz + 16 <= data.len() && out.len() < 200_000 {
+        let eid_i = if is_64bit {
+            i64::from_le_bytes([
+                data[pos],
+                data[pos + 1],
+                data[pos + 2],
+                data[pos + 3],
+                data[pos + 4],
+                data[pos + 5],
+                data[pos + 6],
+                data[pos + 7],
+            ])
+        } else {
+            i32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as i64
+        };
+        if eid_i == -1 {
+            last_good_end = pos + id_sz;
+            break;
+        }
+        let rlen = u32::from_le_bytes([
+            data[pos + id_sz],
+            data[pos + id_sz + 1],
+            data[pos + id_sz + 2],
+            data[pos + id_sz + 3],
+        ]) as usize;
+
+        let step = if eid_i >= 0 && (16..=200_000).contains(&rlen) {
+            let tail_a = pos + id_sz + rlen;
+            let tail_b = pos + id_sz + 4 + rlen;
+            if tail_a + 4 <= data.len()
+                && u32::from_le_bytes([
+                    data[tail_a],
+                    data[tail_a + 1],
+                    data[tail_a + 2],
+                    data[tail_a + 3],
+                ]) as usize
+                    == rlen
+            {
+                Some((tail_a, tail_a + 4))
+            } else if tail_b + 4 <= data.len()
+                && u32::from_le_bytes([
+                    data[tail_b],
+                    data[tail_b + 1],
+                    data[tail_b + 2],
+                    data[tail_b + 3],
+                ]) as usize
+                    == rlen
+            {
+                Some((tail_b, tail_b + 4))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((body_end, next_pos)) = step {
+            let body_start = pos + id_sz + 4;
+            let body = &data[body_start..body_end];
+            if body.len() >= 10 && body[0..4] == hdr_magic {
+                let cat = i32::from_le_bytes([body[6], body[7], body[8], body[9]]);
+                let (bbox_off, bbox_m) = extract_header_bbox_m(body, body_start, is_64bit);
+                let refs = extract_header_refs(body, is_64bit);
+                out.push(HeaderInfo {
+                    eid: eid_i as u64,
+                    cat,
+                    body_start,
+                    body_end,
+                    bbox_off,
+                    bbox_m,
+                    refs,
+                });
+            }
+            pos = next_pos;
+            last_good_end = next_pos;
+            continue;
+        }
+
+        // Resync on `[hdr_magic][0x0000]` strictly past the current record within the next 4 KB.
+        let search_end = (pos + 4096).min(data.len().saturating_sub(id_sz + 10));
+        let mut resynced = false;
+        let mut scan = pos + id_sz + 5;
+        while scan < search_end {
+            if data[scan..scan + 4] == hdr_magic && scan >= id_sz + 4 {
+                let cand_pos = scan - id_sz - 4;
+                if cand_pos > pos {
+                    let cand_rlen = u32::from_le_bytes([
+                        data[cand_pos + id_sz],
+                        data[cand_pos + id_sz + 1],
+                        data[cand_pos + id_sz + 2],
+                        data[cand_pos + id_sz + 3],
+                    ]) as usize;
+                    if (16..=200_000).contains(&cand_rlen) {
+                        pos = cand_pos;
+                        resynced = true;
+                        break;
+                    }
+                }
+            }
+            scan += 1;
+        }
+        if !resynced {
+            break;
+        }
+    }
+    (out, last_good_end)
+}
+
+/// Extract exact 48-byte `[min_x, min_y, min_z, max_x, max_y, max_z]` bbox in metres.
+fn extract_header_bbox_m(
+    body: &[u8],
+    body_start: usize,
+    is_64bit: bool,
+) -> (Option<usize>, Option<[f64; 6]>) {
+    if body.len() < 80 {
+        return (None, None);
+    }
+    let preferred = if is_64bit { 76usize } else { 52usize };
+    if preferred + 48 <= body.len() {
+        if let Some(bb) = valid_bbox_ft(&body[preferred..preferred + 48]) {
+            return (Some(body_start + preferred), Some(bbox_ft_to_m(bb)));
+        }
+    }
+    let mut off = 32usize;
+    while off + 48 <= body.len() {
+        if let Some(bb) = valid_bbox_ft(&body[off..off + 48]) {
+            return (Some(body_start + off), Some(bbox_ft_to_m(bb)));
+        }
+        off += 2;
+    }
+    (None, None)
+}
+
+fn valid_bbox_ft(slice: &[u8]) -> Option<[f64; 6]> {
+    let mut b = [0.0f64; 6];
+    for (i, slot) in b.iter_mut().enumerate() {
+        let v = read_f64_le(slice, i * 8);
+        if !v.is_finite() || v.abs() > 50_000.0 || (v != 0.0 && v.abs() < 1e-4) {
+            return None;
+        }
+        *slot = v;
+    }
+    let dx = b[3] - b[0];
+    let dy = b[4] - b[1];
+    let dz = b[5] - b[2];
+    if dx < -1e-6 || dy < -1e-6 || dz < -1e-6 || (dx + dy + dz) <= 0.20 {
+        return None;
+    }
+    Some(b)
+}
+
+fn bbox_ft_to_m(b: [f64; 6]) -> [f64; 6] {
+    [
+        ft_to_m(b[0]),
+        ft_to_m(b[1]),
+        ft_to_m(b[2]),
+        ft_to_m(b[3]),
+        ft_to_m(b[4]),
+        ft_to_m(b[5]),
+    ]
+}
+
+fn extract_header_refs(body: &[u8], is_64bit: bool) -> Vec<u64> {
+    let mut refs = Vec::new();
+    let stride = if is_64bit { 8 } else { 4 };
+    let lim = body.len().min(96);
+    let mut o = 10usize;
+    while o + stride <= lim && refs.len() < 8 {
+        let v = if is_64bit {
+            u64::from_le_bytes([
+                body[o],
+                body[o + 1],
+                body[o + 2],
+                body[o + 3],
+                body[o + 4],
+                body[o + 5],
+                body[o + 6],
+                body[o + 7],
+            ])
+        } else {
+            u32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]) as u64
+        };
+        if v > 10 && v < 10_000_000 && !refs.contains(&v) {
+            refs.push(v);
+        }
+        o += stride;
+    }
+    refs
+}
+
+fn resolve_labels(h: &HeaderInfo, labels_by_eid: &BTreeMap<u64, Vec<String>>) -> Vec<String> {
+    if let Some(lbls) = labels_by_eid.get(&h.eid) {
+        if !lbls.is_empty() {
+            return lbls.clone();
+        }
+    }
+    for r in &h.refs {
+        if let Some(lbls) = labels_by_eid.get(r) {
+            if !lbls.is_empty() {
+                return lbls.clone();
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Walk self-framed `[eid][hash][rlen][body][rlen]` blocks.
+fn walk_framed_blocks(
+    data: &[u8],
+    start_pos: usize,
+    is_64bit: bool,
+) -> Vec<(u64, usize, usize, usize, usize)> {
+    let mut out = Vec::new();
+    let id_sz = if is_64bit { 8 } else { 4 };
+    let mut pos = start_pos;
+    let n = data.len();
+    while pos + 12 <= n && out.len() < 120_000 {
+        let rlen =
+            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        if (12..=512_000).contains(&rlen) && pos + 4 + rlen + 4 <= n {
+            let tail = u32::from_le_bytes([
+                data[pos + 4 + rlen],
+                data[pos + 4 + rlen + 1],
+                data[pos + 4 + rlen + 2],
+                data[pos + 4 + rlen + 3],
+            ]) as usize;
+            if tail == rlen {
+                let pre_off = pos.saturating_sub(id_sz + 4);
+                let eid = if pos >= id_sz + 4 {
+                    if is_64bit {
+                        u64::from_le_bytes([
+                            data[pre_off],
+                            data[pre_off + 1],
+                            data[pre_off + 2],
+                            data[pre_off + 3],
+                            data[pre_off + 4],
+                            data[pre_off + 5],
+                            data[pre_off + 6],
+                            data[pre_off + 7],
+                        ])
+                    } else {
+                        u32::from_le_bytes([
+                            data[pre_off],
+                            data[pre_off + 1],
+                            data[pre_off + 2],
+                            data[pre_off + 3],
+                        ]) as u64
+                    }
+                } else {
+                    0
+                };
+                out.push((eid, pre_off, pos + 4, pos + 4 + rlen, pos + 4 + rlen + 4));
+                pos += 4 + rlen + 4;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    out
+}
+
+fn detect_direct_cat(body: &[u8]) -> Option<i32> {
+    if body.len() < 4 {
+        return None;
+    }
+    let v = i32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+    is_known_category(v).then_some(v)
+}
+
+fn is_known_category(cat: i32) -> bool {
+    matches!(
+        cat,
+        CAT_WALLS
+            | CAT_WINDOWS
+            | CAT_DOORS
+            | CAT_FLOORS
+            | CAT_ROOFS
+            | CAT_CEILINGS
+            | CAT_FURNITURE
+            | CAT_COLUMNS
+            | CAT_STAIRS
+            | CAT_RAILINGS
+            | CAT_ROOMS
+            | CAT_LEVELS
+            | CAT_GRIDS
+            | CAT_CASEWORK
+            | CAT_PLUMBING
+            | CAT_FRAMING
+            | CAT_SPECIALITY
+    )
+}
+
+fn category_to_kind(cat: i32) -> Option<BimElementKind> {
+    match cat {
+        CAT_LEVELS => Some(BimElementKind::Level),
+        CAT_GRIDS => Some(BimElementKind::Grid),
+        CAT_WALLS => Some(BimElementKind::Wall),
+        CAT_FLOORS => Some(BimElementKind::Floor),
+        CAT_CEILINGS => Some(BimElementKind::Ceiling),
+        CAT_ROOFS => Some(BimElementKind::Roof),
+        CAT_STAIRS => Some(BimElementKind::Stair),
+        CAT_RAILINGS => Some(BimElementKind::Railing),
+        CAT_DOORS => Some(BimElementKind::Door),
+        CAT_WINDOWS => Some(BimElementKind::Window),
+        CAT_COLUMNS => Some(BimElementKind::Column),
+        CAT_FRAMING => Some(BimElementKind::Beam),
+        CAT_ROOMS => Some(BimElementKind::Room),
+        CAT_FURNITURE | CAT_PLUMBING | CAT_CASEWORK | CAT_SPECIALITY => {
+            Some(BimElementKind::Fixture)
+        }
+        _ => None,
+    }
+}
+
+fn category_name(cat: i32) -> &'static str {
+    match cat {
+        CAT_LEVELS => "OST_Levels",
+        CAT_GRIDS => "OST_Grids",
+        CAT_WALLS => "OST_Walls",
+        CAT_FLOORS => "OST_Floors",
+        CAT_CEILINGS => "OST_Ceilings",
+        CAT_ROOFS => "OST_Roofs",
+        CAT_STAIRS => "OST_Stairs",
+        CAT_RAILINGS => "OST_StairsRailing",
+        CAT_DOORS => "OST_Doors",
+        CAT_WINDOWS => "OST_Windows",
+        CAT_COLUMNS => "OST_Columns",
+        CAT_FRAMING => "OST_StructuralFraming",
+        CAT_ROOMS => "OST_Rooms",
+        CAT_FURNITURE => "OST_Furniture",
+        CAT_PLUMBING => "OST_PlumbingFixtures",
+        CAT_CASEWORK => "OST_Casework",
+        CAT_SPECIALITY => "OST_SpecialityEquipment",
+        _ => "UnknownOpaque",
+    }
+}
+
+fn default_kind_label(kind: &BimElementKind, eid: u64) -> String {
+    match kind {
+        BimElementKind::Level => format!("Level {eid}"),
+        BimElementKind::Wall => format!("Wall {eid}"),
+        BimElementKind::Door => format!("Door {eid}"),
+        BimElementKind::Window => format!("Window {eid}"),
+        BimElementKind::Floor => format!("Floor {eid}"),
+        BimElementKind::Roof => format!("Roof {eid}"),
+        BimElementKind::Ceiling => format!("Ceiling {eid}"),
+        BimElementKind::Room => format!("Room {eid}"),
+        BimElementKind::Stair => format!("Stair {eid}"),
+        BimElementKind::Railing => format!("Railing {eid}"),
+        BimElementKind::Fixture => format!("Fixture {eid}"),
+        _ => format!("Element {eid}"),
+    }
+}
+
+fn make_base_elem(
+    id: String,
+    eid: u64,
+    format_year: u16,
+    partition_id: u32,
+    kind: BimElementKind,
+    category: &str,
+    name: String,
+) -> BimElement {
+    BimElement {
+        id,
+        element_id: eid,
+        unique_id: format!("bim-{format_year}-{partition_id}-{eid}"),
+        kind,
+        category: category.into(),
+        name,
+        storey_id: None,
+        family_symbol_id: None,
+        family_name: None,
+        type_name: None,
+        host_id: None,
+        structural_role: None,
+        is_external: false,
+        locked: false,
+        is_opaque: false,
+        original_blob_hex: None,
+        elevation_m: None,
+        height_m: None,
+        thickness_m: None,
+        width_m: None,
+        depth_m: None,
+        sill_m: None,
+        rotation_rad: None,
+        fixture_kind: None,
+        line_xy: Vec::new(),
+        polygon_xy: Vec::new(),
+        holes_xy: Vec::new(),
+        layers: Vec::new(),
+        riser_count: None,
+        tread_depth_m: None,
+        parameters: BTreeMap::new(),
+        grep: None,
+    }
+}
+
+fn nearest_storey(storeys: &[(String, f64)], z_m: f64) -> (String, f64) {
+    let mut best = &storeys[0];
+    let mut best_d = (best.1 - z_m).abs();
+    for s in storeys.iter().skip(1) {
+        let d = (s.1 - z_m).abs();
+        if d < best_d {
+            best = s;
+            best_d = d;
+        }
+    }
+    (best.0.clone(), best.1)
+}
+
+/// Extract length-prefixed UTF-16LE strings supporting ASCII and full Hebrew (`U+0590..U+05FF`).
+pub fn extract_utf16_strings(buf: &[u8], min_len: usize, max_len: usize) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = buf.len();
+    while i + 6 < n {
+        let slen = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
+        if (min_len..=max_len).contains(&slen) && i + 4 + slen * 2 <= n {
+            let slice = &buf[i + 4..i + 4 + slen * 2];
+            let mut ok = true;
+            let mut has_alpha = false;
+            let mut units = Vec::with_capacity(slen);
+            for c in slice.chunks_exact(2) {
+                let u = u16::from_le_bytes([c[0], c[1]]);
+                let is_ascii = (32..=126).contains(&u);
+                let is_hebrew = (0x0590..=0x05FF).contains(&u);
+                let is_latin1 = (0x00A0..=0x00FF).contains(&u) || matches!(u, 0x2013 | 0x2014);
+                if !(is_ascii || is_hebrew || is_latin1) {
+                    ok = false;
+                    break;
+                }
+                if (65..=90).contains(&u)
+                    || (97..=122).contains(&u)
+                    || (0x05D0..=0x05EA).contains(&u)
+                {
+                    has_alpha = true;
+                }
+                units.push(u);
+            }
+            if ok && has_alpha {
+                if let Ok(s) = String::from_utf16(&units) {
+                    out.push((i, s));
+                    i += 4 + slen * 2;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn extract_clean_labels(body: &[u8]) -> Vec<String> {
+    extract_utf16_strings(body, 2, 72)
+        .into_iter()
+        .map(|(_, s)| s.trim().to_string())
+        .filter(|s| {
+            let low = s.to_ascii_lowercase();
+            !low.ends_with(".fbx")
+                && !low.ends_with(".xml")
+                && !low.ends_with(".png")
+                && !low.contains("sunandsky")
+                && !low.contains("assetlibrary")
+                && !low.contains("implementation")
+        })
+        .collect()
+}
+
+fn extract_level_elevation_ft(body: &[u8], base_off: usize) -> (Option<usize>, f64) {
+    let lim = body.len().min(512);
+    for o in 0..lim.saturating_sub(8) {
+        let v = read_f64_le(body, o);
+        let bits = v.to_bits();
+        let exp = (bits >> 52) & 0x7FF;
+        if (1021..=1032).contains(&exp) && v.is_finite() && (6.0..=300.0).contains(&v.abs()) {
+            let is_clean = (bits & 0xFFF) == 0 || (v * 100.0 - (v * 100.0).round()).abs() < 1e-4;
+            if is_clean {
+                return (Some(base_off + o), v);
+            }
+        }
+    }
+    (None, 0.0)
+}
+
+fn extract_first_f64_off(body: &[u8], base_off: usize) -> Option<usize> {
+    let (off, _) = extract_architectural_doubles(body, base_off);
+    off
+}
+
+fn extract_architectural_doubles(body: &[u8], base_off: usize) -> (Option<usize>, Vec<f64>) {
+    let mut vals = Vec::new();
+    let mut first_off = None;
+    let lim = body.len().min(4096);
+    for o in 0..lim.saturating_sub(8) {
+        let bits = u64::from_le_bytes([
+            body[o],
+            body[o + 1],
+            body[o + 2],
+            body[o + 3],
+            body[o + 4],
+            body[o + 5],
+            body[o + 6],
+            body[o + 7],
+        ]);
+        let exp = (bits >> 52) & 0x7FF;
+        if (1016..=1034).contains(&exp) {
+            let v = f64::from_bits(bits);
+            if v.is_finite() && (0.05..=500.0).contains(&v.abs()) {
+                let is_clean =
+                    (bits & 0xFFF) == 0 || (v * 100.0 - (v * 100.0).round()).abs() < 1e-4;
+                if is_clean {
+                    if first_off.is_none() {
+                        first_off = Some(base_off + o);
+                    }
+                    vals.push(v);
+                    if vals.len() >= 24 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (first_off, vals)
+}
+
+fn parse_dim_from_name_m(name: &str) -> Option<f64> {
+    let mut cur = String::new();
+    let mut nums = Vec::new();
+    for ch in name.chars() {
+        if ch.is_ascii_digit() || ch == '.' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if let Ok(v) = cur.parse::<f64>() {
+                nums.push(v);
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        if let Ok(v) = cur.parse::<f64>() {
+            nums.push(v);
+        }
+    }
+    for v in nums {
+        if (60.0..=300.0).contains(&v) {
+            return Some((v / 100.0 * 1000.0).round() / 1000.0);
+        }
+        if (500.0..=3000.0).contains(&v) {
+            return Some((v / 1000.0 * 1000.0).round() / 1000.0);
+        }
+    }
+    None
+}
+
+fn read_f64_le(buf: &[u8], off: usize) -> f64 {
+    f64::from_le_bytes([
+        buf[off],
+        buf[off + 1],
+        buf[off + 2],
+        buf[off + 3],
+        buf[off + 4],
+        buf[off + 5],
+        buf[off + 6],
+        buf[off + 7],
+    ])
+}
+
+fn read_bbox_ft(buf: &[u8], off: usize) -> [f64; 6] {
+    [
+        read_f64_le(buf, off),
+        read_f64_le(buf, off + 8),
+        read_f64_le(buf, off + 16),
+        read_f64_le(buf, off + 24),
+        read_f64_le(buf, off + 32),
+        read_f64_le(buf, off + 40),
+    ]
+}
+
+fn write_bbox_ft(b: &[f64; 6]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    for v in b {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}

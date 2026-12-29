@@ -148,6 +148,7 @@ pub fn patch_bim_bytes(raw: &[u8], ops: &[PatchOp], opts: &PatchOptions) -> BimR
         .into_iter()
         .map(|s| s.to_string())
         .collect();
+    let mut has_synthetic_part = false;
     for path in &all_paths {
         if !path.starts_with("Partitions/") {
             continue;
@@ -156,6 +157,7 @@ pub fn patch_bim_bytes(raw: &[u8], ops: &[PatchOp], opts: &PatchOptions) -> BimR
             continue;
         };
         if let Some(payload) = decode_partition_payload(bytes) {
+            has_synthetic_part = true;
             for el in &payload.elements {
                 if payload.is_opaque || el.is_opaque {
                     opaque_ids.insert(el.id.clone());
@@ -169,6 +171,143 @@ pub fn patch_bim_bytes(raw: &[u8], ops: &[PatchOp], opts: &PatchOptions) -> BimR
             }
             partition_payloads.insert(path.clone(), payload);
         }
+    }
+
+    // Real binary container surgical patch path (multi-member raw DEFLATE partitions).
+    if !has_synthetic_part && all_paths.iter().any(|p| p.starts_with("Partitions/")) {
+        let mut real_edits: Vec<crate::real_rvt::RealBimEdit> = Vec::new();
+        let mut touched_ids: Vec<String> = Vec::new();
+        let mut deleted_ids: Vec<String> = Vec::new();
+        for op in ops {
+            match op {
+                PatchOp::MoveWall {
+                    element_id,
+                    delta_xy,
+                } => {
+                    touched_ids.push(element_id.clone());
+                    real_edits.push(crate::real_rvt::RealBimEdit::MoveXy {
+                        element_id: element_id.clone(),
+                        dx_m: delta_xy[0],
+                        dy_m: delta_xy[1],
+                    });
+                }
+                PatchOp::MoveOpening {
+                    element_id,
+                    position_xy,
+                    ..
+                } => {
+                    touched_ids.push(element_id.clone());
+                    real_edits.push(crate::real_rvt::RealBimEdit::MoveXy {
+                        element_id: element_id.clone(),
+                        dx_m: position_xy[0],
+                        dy_m: position_xy[1],
+                    });
+                }
+                PatchOp::DeleteElement { element_id } => {
+                    deleted_ids.push(element_id.clone());
+                    real_edits.push(crate::real_rvt::RealBimEdit::Delete {
+                        element_id: element_id.clone(),
+                    });
+                }
+                PatchOp::UpdateWall {
+                    element_id,
+                    thickness_m,
+                    height_m,
+                    ..
+                } => {
+                    touched_ids.push(element_id.clone());
+                    real_edits.push(crate::real_rvt::RealBimEdit::SetSize {
+                        element_id: element_id.clone(),
+                        width_m: *thickness_m,
+                        height_m: *height_m,
+                    });
+                }
+                PatchOp::ResizeOpening {
+                    element_id,
+                    width_m,
+                    height_m,
+                    ..
+                } => {
+                    touched_ids.push(element_id.clone());
+                    real_edits.push(crate::real_rvt::RealBimEdit::SetSize {
+                        element_id: element_id.clone(),
+                        width_m: *width_m,
+                        height_m: *height_m,
+                    });
+                }
+                PatchOp::EditSlab {
+                    element_id,
+                    thickness_m: Some(t),
+                    ..
+                } => {
+                    touched_ids.push(element_id.clone());
+                    real_edits.push(crate::real_rvt::RealBimEdit::SetSize {
+                        element_id: element_id.clone(),
+                        width_m: None,
+                        height_m: Some(*t),
+                    });
+                }
+                PatchOp::SetParameter {
+                    element_id, value, ..
+                } => {
+                    if let Some(v) = value.as_f64() {
+                        touched_ids.push(element_id.clone());
+                        real_edits.push(crate::real_rvt::RealBimEdit::SetPrimaryF64 {
+                            element_id: element_id.clone(),
+                            value_m: v,
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut total_applied = 0usize;
+        for path in &all_paths {
+            if !path.starts_with("Partitions/") {
+                continue;
+            }
+            let Some(bytes) = cfbf.get_stream(path).map(|b| b.to_vec()) else {
+                continue;
+            };
+            if let Some((patched_bytes, applied)) = crate::real_rvt::patch_real_partition_stream(
+                &bytes,
+                path,
+                info.format_year,
+                info.is_64bit_element_ids,
+                &real_edits,
+            )? {
+                cfbf.set_stream(path, patched_bytes);
+                dual.mark_dirty(path);
+                total_applied += applied;
+            }
+        }
+
+        info.save_count = info.save_count.saturating_add(1);
+        cfbf.set_stream("BasicFileInfo", serialize_basic_file_info(&info));
+        dual.mark_dirty("BasicFileInfo");
+
+        let out_bytes = cfbf.serialize()?;
+        let verification = verify_patched_container(&out_bytes, &dual, &[], &[])?;
+        let touched_streams: Vec<String> = dual.dirty_paths.iter().cloned().collect();
+        let untouched_stream_count = dual.untouched_hashes().len();
+        let _ = total_applied;
+        return Ok(PatchOutput {
+            bytes: out_bytes,
+            summary: PatchSummary {
+                format_year: info.format_year,
+                detached_from_central,
+                regen: RegenReport {
+                    touched_ids,
+                    deleted_ids,
+                    ..Default::default()
+                },
+                touched_streams,
+                untouched_stream_count,
+                verification,
+                report_entries,
+            },
+        });
     }
 
     // Refuse partial mutations targeting opaque elements (including those in opaque partitions).
@@ -396,6 +535,7 @@ pub fn write_bim_bytes(doc: &CanonicalDocument, opts: &WriteOptions) -> BimResul
         file_kind: opts.file_kind.clone(),
         is_64bit_element_ids: opts.format_year >= 2024,
         extra_lines: doc.basic_file_info.extra_lines.clone(),
+        raw_prefix_hex: None,
     };
     cfbf.set_stream("BasicFileInfo", serialize_basic_file_info(&info));
     cfbf.set_stream(

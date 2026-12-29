@@ -1,12 +1,14 @@
 //! Root metadata stream parsers and serializers:
-//! - `BasicFileInfo` (version year, build, GUIDs, worksharing flags, central path, locale, save counter)
-//! - Embedded PNG preview (`RevitPreview4.0` / `*Preview*` stream)
-//! - `TransmissionData` (external linked model / CAD reference graph)
+//! - `BasicFileInfo` (binary prefix preserved cleanly, version year, build, GUIDs,
+//!   worksharing flags, central path, locale, save counter)
+//! - Embedded PNG preview (`*Preview4.0` / `*Preview*` stream)
+//! - `TransmissionData` (4-byte length-prefixed UTF-16LE / UTF-8 XML external references)
 //! - `PartAtom` (family XML type/parameter catalog)
-//! - `Global/ContentDocuments` nested family container inventory
+//! - `ProjectInformation` (embedded ZIP/XML Atom metadata)
 
 use crate::cfbf::CfbfDocument;
 use crate::error::{BimError, BimResult};
+use crate::paging::inflate_raw_deflate;
 use serde::{Deserialize, Serialize};
 
 pub const VERIFIED_WRITE_VERSIONS: std::ops::RangeInclusive<u16> = 2018..=2027;
@@ -36,6 +38,9 @@ pub struct BasicFileInfo {
     /// Raw unknown key-value lines preserved verbatim for lossless round-tripping.
     #[serde(default)]
     pub extra_lines: Vec<String>,
+    /// Binary prefix preceding the UTF-16LE key-value text block (when present).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_prefix_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -63,6 +68,12 @@ pub struct PreviewInfo {
     pub byte_len: usize,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectInfoMeta {
+    pub title: String,
+    pub entries: Vec<(String, String)>,
+}
+
 /// Detect encrypted / DRM-protected containers and refuse without attempting decryption.
 pub fn check_not_encrypted(cfbf: &CfbfDocument) -> BimResult<()> {
     for path in cfbf.stream_paths() {
@@ -80,9 +91,39 @@ pub fn check_not_encrypted(cfbf: &CfbfDocument) -> BimResult<()> {
     Ok(())
 }
 
-/// Parse `BasicFileInfo` from UTF-16LE or UTF-8 key-value lines.
+/// Locate the byte offset where the UTF-16LE key-value text block starts inside `BasicFileInfo`.
+fn find_kv_start_utf16(raw: &[u8]) -> Option<usize> {
+    for marker in [
+        "Worksharing:",
+        "Format:",
+        "Build:",
+        "Username:",
+        "Central Model Path:",
+    ] {
+        let needle: Vec<u8> = marker
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        if let Some(pos) = raw
+            .windows(needle.len())
+            .position(|w| w == needle.as_slice())
+        {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+/// Parse `BasicFileInfo` from binary-prefixed UTF-16LE or plain UTF-16LE/UTF-8 key-value lines.
 pub fn parse_basic_file_info(raw: &[u8], file_ext_hint: &str) -> BasicFileInfo {
-    let text = decode_utf16le_or_utf8(raw);
+    let (prefix_bytes, text) = if let Some(start) = find_kv_start_utf16(raw) {
+        let pref = if start > 4 { Some(&raw[..start]) } else { None };
+        let kv = decode_utf16le_exact(&raw[start..]);
+        (pref, kv)
+    } else {
+        (None, decode_utf16le_or_utf8(raw))
+    };
+
     let mut info = BasicFileInfo {
         format_year: 0,
         is_saved_in_current_version: true,
@@ -91,11 +132,14 @@ pub fn parse_basic_file_info(raw: &[u8], file_ext_hint: &str) -> BasicFileInfo {
             "rte" => "template".to_string(),
             _ => "project".to_string(),
         },
+        raw_prefix_hex: prefix_bytes.map(hex_encode),
         ..Default::default()
     };
 
     for line in text.lines() {
-        let trimmed = line.trim().trim_matches('\0');
+        let trimmed = line
+            .trim()
+            .trim_matches(|c: char| c == '\0' || c == '\u{0a0d}');
         if trimmed.is_empty() {
             continue;
         }
@@ -116,16 +160,18 @@ pub fn parse_basic_file_info(raw: &[u8], file_ext_hint: &str) -> BasicFileInfo {
                 "iscentral" => info.is_central = parse_bool(&val),
                 "islocal" => info.is_local = parse_bool(&val),
                 "username" => info.username = val,
-                "central model path" | "centralmodelpath" => info.central_path = val,
+                "central model path" | "centralmodelpath" | "central file path" => {
+                    info.central_path = val
+                }
                 "format" | "release" | "product version" => {
                     if let Some(y) = extract_year(&val) {
                         info.format_year = y;
                     }
                 }
-                "build" => {
+                k if k == "build" || k.ends_with(" build") => {
                     info.build = val.clone();
                     if info.format_year == 0 {
-                        if let Some(y) = extract_year(&val) {
+                        if let Some(y) = extract_year_from_build(&val) {
                             info.format_year = y;
                         }
                     }
@@ -155,7 +201,10 @@ pub fn parse_basic_file_info(raw: &[u8], file_ext_hint: &str) -> BasicFileInfo {
                             info.format_year = y;
                         }
                     }
-                    info.extra_lines.push(trimmed.to_string());
+                    // Skip stray non-printable fragments if any remain.
+                    if trimmed.chars().all(|c| !c.is_control() || c == '\t') {
+                        info.extra_lines.push(trimmed.to_string());
+                    }
                 }
             }
         } else if info.format_year == 0 {
@@ -165,6 +214,11 @@ pub fn parse_basic_file_info(raw: &[u8], file_ext_hint: &str) -> BasicFileInfo {
         }
     }
 
+    if info.format_year == 0 {
+        if let Some(y) = extract_year_from_build(&info.build) {
+            info.format_year = y;
+        }
+    }
     if info.format_year == 0 {
         if let Some(y) = extract_year(&text) {
             info.format_year = y;
@@ -178,6 +232,7 @@ pub fn parse_basic_file_info(raw: &[u8], file_ext_hint: &str) -> BasicFileInfo {
 }
 
 /// Serialize `BasicFileInfo` into clean UTF-16LE `BasicFileInfo` stream bytes.
+/// Preserves the binary prefix header when originating from a binary-prefixed container.
 pub fn serialize_basic_file_info(info: &BasicFileInfo) -> Vec<u8> {
     let ws = if info.is_central {
         "Central"
@@ -213,13 +268,20 @@ pub fn serialize_basic_file_info(info: &BasicFileInfo) -> Vec<u8> {
     text.push_str(&format!("Save Count: {}\r\n", info.save_count));
     text.push_str(&format!("FileKind: {}\r\n", info.file_kind));
     for extra in &info.extra_lines {
-        text.push_str(extra);
-        text.push_str("\r\n");
+        if !extra.trim().is_empty() {
+            text.push_str(extra);
+            text.push_str("\r\n");
+        }
     }
 
-    let mut out = Vec::with_capacity(text.len() * 2 + 4);
-    // 4-byte LE header version prefix + UTF-16LE payload.
-    out.extend_from_slice(&0x0000_0001u32.to_le_bytes());
+    let prefix = info
+        .raw_prefix_hex
+        .as_deref()
+        .and_then(hex_decode)
+        .unwrap_or_else(|| 0x0000_0001u32.to_le_bytes().to_vec());
+
+    let mut out = Vec::with_capacity(prefix.len() + text.len() * 2);
+    out.extend_from_slice(&prefix);
     for u in text.encode_utf16() {
         out.extend_from_slice(&u.to_le_bytes());
     }
@@ -257,172 +319,256 @@ pub fn extract_preview_info(cfbf: &CfbfDocument) -> Option<PreviewInfo> {
     None
 }
 
-/// Parse `TransmissionData` XML external-reference entries.
+/// Parse `TransmissionData` XML external-reference entries (handling optional 4-byte LE length prefix).
 pub fn parse_transmission_data(raw: &[u8]) -> Vec<LinkedModelRef> {
-    let text = decode_utf16le_or_utf8(raw);
-    let mut out = Vec::new();
-    let mut idx = 0usize;
-    let mut cursor = 0usize;
-    while let Some(rel_start) = text[cursor..].find("<ExternalFileReference") {
-        let start = cursor + rel_start;
+    let payload = if raw.len() >= 6 {
+        let maybe_len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
+        if maybe_len > 0 && maybe_len <= raw.len() - 4 && raw[4] == b'<' {
+            &raw[4..4 + maybe_len]
+        } else if raw[4] == b'<' && raw[5] == 0 {
+            &raw[4..]
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    let text = decode_utf16le_or_utf8(payload);
+    let mut links = Vec::new();
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("<ExternalFileReference") {
+        let start = pos + rel;
         let end = text[start..]
             .find("</ExternalFileReference>")
-            .map(|e| start + e)
+            .map(|e| start + e + "</ExternalFileReference>".len())
+            .or_else(|| text[start..].find("/>").map(|e| start + e + 2))
             .unwrap_or(text.len());
         let block = &text[start..end];
-        let path = extract_xml_tag(block, "LastSavedPath")
-            .or_else(|| extract_xml_tag(block, "DesiredPath"))
+        let id = xml_tag_or_attr(block, "ElementId")
+            .unwrap_or_else(|| format!("link-{}", links.len() + 1));
+        let path = xml_tag_or_attr(block, "LastSavedPath")
+            .or_else(|| xml_tag_or_attr(block, "DesiredPath"))
+            .or_else(|| xml_tag_or_attr(block, "Path"))
             .unwrap_or_default();
-        let ref_type = extract_xml_tag(block, "ExternalFileReferenceType").unwrap_or_default();
-        let load_state = extract_xml_tag(block, "DesiredLoadState")
-            .or_else(|| extract_xml_tag(block, "LoadState"))
-            .unwrap_or_else(|| "Loaded".to_string());
-        let path_type = extract_xml_tag(block, "PathType").unwrap_or_default();
+        let path_type = xml_tag_or_attr(block, "PathType").unwrap_or_default();
+        let load_state = xml_tag_or_attr(block, "LoadState")
+            .or_else(|| xml_tag_or_attr(block, "DesiredLoadState"))
+            .unwrap_or_else(|| "Unknown".into());
+        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
         if !path.is_empty() {
-            idx += 1;
-            let format = std::path::Path::new(&path)
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_else(|| ref_type.to_ascii_lowercase());
-            out.push(LinkedModelRef {
-                id: format!("link-{idx}"),
+            links.push(LinkedModelRef {
+                id,
                 path,
-                format,
+                format: if ext.is_empty() { "rvt".into() } else { ext },
                 load_state,
-                is_relative: path_type.eq_ignore_ascii_case("relative"),
+                is_relative: path_type.to_ascii_lowercase().contains("relative"),
             });
         }
-        cursor = end.saturating_add(1).min(text.len());
+        pos = end;
     }
-    out
+    links
 }
 
+/// Serialize `TransmissionData` back into clean UTF-16LE XML.
 pub fn serialize_transmission_data(links: &[LinkedModelRef], is_transmitted: bool) -> Vec<u8> {
     let mut xml = String::from(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<TransmissionData version=\"4\" isTransmitted=\"",
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<TransmissionData isTransmitted=\"",
     );
     xml.push_str(if is_transmitted { "true" } else { "false" });
     xml.push_str("\">\n");
-    for link in links {
-        let ptype = if link.is_relative {
+    for l in links {
+        let ptype = if l.is_relative {
             "Relative"
         } else {
             "Absolute"
         };
-        xml.push_str("  <ExternalFileReference>\n");
         xml.push_str(&format!(
-            "    <ExternalFileReferenceType>{}</ExternalFileReferenceType>\n",
-            xml_escape(&link.format)
+            "  <ExternalFileReference>\n    <ElementId>{}</ElementId>\n    <LastSavedPath>{}</LastSavedPath>\n    <PathType>{}</PathType>\n    <LoadState>{}</LoadState>\n  </ExternalFileReference>\n",
+            xml_escape(&l.id),
+            xml_escape(&l.path),
+            ptype,
+            xml_escape(&l.load_state)
         ));
-        xml.push_str(&format!(
-            "    <LastSavedPath>{}</LastSavedPath>\n",
-            xml_escape(&link.path)
-        ));
-        xml.push_str(&format!(
-            "    <DesiredPath>{}</DesiredPath>\n",
-            xml_escape(&link.path)
-        ));
-        xml.push_str(&format!("    <PathType>{ptype}</PathType>\n"));
-        xml.push_str(&format!(
-            "    <DesiredLoadState>{}</DesiredLoadState>\n",
-            xml_escape(&link.load_state)
-        ));
-        xml.push_str("  </ExternalFileReference>\n");
     }
     xml.push_str("</TransmissionData>\n");
-    xml.into_bytes()
+    xml.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
 }
 
-/// Parse `PartAtom` Atom/XML family type & parameter catalog.
+/// Parse `PartAtom` XML family catalog.
 pub fn parse_part_atom(raw: &[u8]) -> PartAtomInfo {
     let text = decode_utf16le_or_utf8(raw);
     let mut info = PartAtomInfo {
-        family_name: extract_xml_tag(&text, "title").unwrap_or_default(),
-        category: extract_xml_tag(&text, "term").unwrap_or_default(),
+        family_name: xml_tag_or_attr(&text, "title").unwrap_or_default(),
+        category: xml_tag_or_attr(&text, "term").unwrap_or_default(),
         types: Vec::new(),
         parameter_names: Vec::new(),
     };
-    let mut cursor = 0usize;
-    while let Some(pos) = text[cursor..].find("<type") {
-        let s = cursor + pos;
-        let end = text[s..].find('>').map(|e| s + e).unwrap_or(text.len());
-        let tag = &text[s..end];
-        if let Some(name) = extract_xml_attr(tag, "name") {
-            if !info.types.contains(&name) {
-                info.types.push(name);
+    let mut pos = 0usize;
+    while let Some(rel) = text[pos..].find("<g:name>") {
+        let s = pos + rel + 8;
+        if let Some(e) = text[s..].find("</g:name>") {
+            let val = text[s..s + e].trim().to_string();
+            if !val.is_empty() && !info.types.contains(&val) {
+                info.types.push(val);
             }
+            pos = s + e + 9;
+        } else {
+            break;
         }
-        cursor = end.saturating_add(1).min(text.len());
     }
-    let mut pcur = 0usize;
-    while let Some(pos) = text[pcur..].find("<param") {
-        let s = pcur + pos;
-        let end = text[s..].find('>').map(|e| s + e).unwrap_or(text.len());
-        let tag = &text[s..end];
-        if let Some(name) = extract_xml_attr(tag, "name") {
-            if !info.parameter_names.contains(&name) {
-                info.parameter_names.push(name);
+    if info.types.is_empty() {
+        let mut p = 0usize;
+        while let Some(rel) = text[p..].find("<type name=\"") {
+            let s = p + rel + 12;
+            if let Some(e) = text[s..].find('"') {
+                let val = text[s..s + e].trim().to_string();
+                if !val.is_empty() && !info.types.contains(&val) {
+                    info.types.push(val);
+                }
+                p = s + e + 1;
+            } else {
+                break;
             }
         }
-        pcur = end.saturating_add(1).min(text.len());
+    }
+    if info.types.is_empty() {
+        let mut p = 0usize;
+        while let Some(rel) = text[p..].find("type=\"") {
+            let s = p + rel + 6;
+            if let Some(e) = text[s..].find('"') {
+                let val = text[s..s + e].trim().to_string();
+                if !val.is_empty() && !info.types.contains(&val) {
+                    info.types.push(val);
+                }
+                p = s + e + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    let mut p = 0usize;
+    while let Some(rel) = text[p..].find("<param name=\"") {
+        let s = p + rel + 13;
+        if let Some(e) = text[s..].find('"') {
+            let val = text[s..s + e].trim().to_string();
+            if !val.is_empty() && !info.parameter_names.contains(&val) {
+                info.parameter_names.push(val);
+            }
+            p = s + e + 1;
+        } else {
+            break;
+        }
     }
     info
 }
 
-/// Decode UTF-16LE (BOM or heuristic null-byte ratio) with UTF-8 fallback.
+/// Parse `ProjectInformation` embedded ZIP archive (`PK\x03\x04`) containing Atom XML metadata.
+pub fn parse_project_information(raw: &[u8]) -> Option<ProjectInfoMeta> {
+    if raw.len() < 30 || &raw[..4] != b"PK\x03\x04" {
+        if raw.starts_with(b"<?xml") || raw.starts_with(b"<entry") {
+            let text = decode_utf16le_or_utf8(raw);
+            return Some(ProjectInfoMeta {
+                title: xml_tag_or_attr(&text, "title").unwrap_or_default(),
+                entries: Vec::new(),
+            });
+        }
+        return None;
+    }
+    let mut pos = 0usize;
+    while pos + 30 <= raw.len() && &raw[pos..pos + 4] == b"PK\x03\x04" {
+        let method = u16::from_le_bytes([raw[pos + 8], raw[pos + 9]]);
+        let comp_sz =
+            u32::from_le_bytes([raw[pos + 18], raw[pos + 19], raw[pos + 20], raw[pos + 21]])
+                as usize;
+        let fname_len = u16::from_le_bytes([raw[pos + 26], raw[pos + 27]]) as usize;
+        let extra_len = u16::from_le_bytes([raw[pos + 28], raw[pos + 29]]) as usize;
+        let name_start = pos + 30;
+        let data_start = name_start + fname_len + extra_len;
+        if data_start + comp_sz > raw.len() {
+            break;
+        }
+        let fname = String::from_utf8_lossy(&raw[name_start..name_start + fname_len]);
+        let payload = &raw[data_start..data_start + comp_sz];
+        if fname.to_ascii_lowercase().ends_with(".xml") {
+            let xml_bytes = if method == 0 {
+                payload.to_vec()
+            } else if method == 8 {
+                inflate_raw_deflate(payload).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            if !xml_bytes.is_empty() {
+                let text = decode_utf16le_or_utf8(&xml_bytes);
+                let title = xml_tag_or_attr(&text, "title").unwrap_or_default();
+                let mut entries = Vec::new();
+                for tag in ["category", "author", "name", "updated", "content"] {
+                    if let Some(v) = xml_tag_or_attr(&text, tag) {
+                        if !v.is_empty() {
+                            entries.push((tag.to_string(), v));
+                        }
+                    }
+                }
+                return Some(ProjectInfoMeta { title, entries });
+            }
+        }
+        pos = data_start + comp_sz;
+    }
+    None
+}
+
+pub fn decode_utf16le_exact(raw: &[u8]) -> String {
+    let u16s: Vec<u16> = raw
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    String::from_utf16_lossy(&u16s)
+}
+
 pub fn decode_utf16le_or_utf8(raw: &[u8]) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
-        let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
+        return decode_utf16le_exact(&raw[2..]);
     }
-    let sample = &raw[..raw.len().min(256)];
-    let odd_nulls = sample
-        .iter()
-        .skip(1)
-        .step_by(2)
-        .filter(|&&b| b == 0)
-        .count();
-    let half = (sample.len() / 2).max(1);
-    if odd_nulls * 4 >= half {
-        // Skip optional 4-byte LE header prefix if present (common in BasicFileInfo).
-        let start = if raw.len() >= 6 && raw[1] == 0 && raw[2] == 0 && raw[3] == 0 {
-            4
+    let slice =
+        if raw.len() >= 4 && raw[0] == 0x01 && raw[1] == 0x00 && raw[2] == 0x00 && raw[3] == 0x00 {
+            &raw[4..]
         } else {
-            0
+            raw
         };
-        let units: Vec<u16> = raw[start..]
+    let even = slice.len() - (slice.len() % 2);
+    let zero_odd = slice.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+    let total_pairs = (even / 2).max(1);
+    if zero_odd * 10 >= total_pairs * 4 {
+        let u16s: Vec<u16> = slice[..even]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
-        return String::from_utf16_lossy(&units);
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(raw).to_string()
     }
-    String::from_utf8_lossy(raw).into_owned()
 }
 
 fn parse_bool(s: &str) -> bool {
     matches!(
         s.trim().to_ascii_lowercase().as_str(),
-        "true" | "yes" | "1" | "enabled"
+        "true" | "1" | "yes" | "enabled"
     )
 }
 
-fn extract_year(text: &str) -> Option<u16> {
-    let bytes = text.as_bytes();
+fn extract_year(s: &str) -> Option<u16> {
+    let bytes = s.as_bytes();
     for i in 0..bytes.len().saturating_sub(3) {
         if bytes[i] == b'2'
             && bytes[i + 1] == b'0'
             && bytes[i + 2].is_ascii_digit()
             && bytes[i + 3].is_ascii_digit()
         {
-            if let Ok(s) = std::str::from_utf8(&bytes[i..i + 4]) {
-                if let Ok(y) = s.parse::<u16>() {
-                    if (2010..=2040).contains(&y) {
-                        return Some(y);
-                    }
+            if let Ok(y) = s[i..i + 4].parse::<u16>() {
+                if (2008..=2040).contains(&y) {
+                    return Some(y);
                 }
             }
         }
@@ -430,19 +576,42 @@ fn extract_year(text: &str) -> Option<u16> {
     None
 }
 
-fn extract_xml_tag(text: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = text.find(&open)? + open.len();
-    let e = text[s..].find(&close)? + s;
-    Some(xml_unescape(text[s..e].trim()))
+fn extract_year_from_build(build: &str) -> Option<u16> {
+    // Prefer explicit product year appearing before "(Build: ...)" metadata.
+    if let Some(before_paren) = build.split('(').next() {
+        if let Some(y) = extract_year(before_paren) {
+            return Some(y);
+        }
+    }
+    // Otherwise check YYYYMMDD build timestamp (which is typically year-1 or year).
+    let trimmed = build.trim();
+    if trimmed.len() >= 8 && trimmed.as_bytes()[..8].iter().all(|b| b.is_ascii_digit()) {
+        if let Ok(y) = trimmed[..4].parse::<u16>() {
+            if (2008..=2040).contains(&y) {
+                return Some(y + 1);
+            }
+        }
+    }
+    extract_year(build)
 }
 
-fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
-    let needle = format!("{attr}=\"");
-    let s = tag.find(&needle)? + needle.len();
-    let e = tag[s..].find('"')? + s;
-    Some(xml_unescape(&tag[s..e]))
+fn xml_tag_or_attr(xml: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}>");
+    let close = format!("</{name}>");
+    if let Some(i) = xml.find(&open) {
+        let s = i + open.len();
+        if let Some(e) = xml[s..].find(&close) {
+            return Some(xml[s..s + e].trim().to_string());
+        }
+    }
+    let attr = format!("{name}=\"");
+    if let Some(i) = xml.find(&attr) {
+        let s = i + attr.len();
+        if let Some(e) = xml[s..].find('"') {
+            return Some(xml[s..s + e].trim().to_string());
+        }
+    }
+    None
 }
 
 fn xml_escape(s: &str) -> String {
@@ -452,9 +621,25 @@ fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&gt;", ">")
-        .replace("&lt;", "<")
-        .replace("&amp;", "&")
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(hex.len() / 2);
+    let b = hex.as_bytes();
+    for i in (0..b.len()).step_by(2) {
+        let hi = (b[i] as char).to_digit(16)? as u8;
+        let lo = (b[i + 1] as char).to_digit(16)? as u8;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
 }
