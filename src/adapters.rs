@@ -473,13 +473,259 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         }
     }
 
-    // Build level lookup and ensure every non-opaque element has cached GRep geometry.
-    let mut level_list: Vec<(String, String, f64)> = elements
+    // Synthesize a clean preview fixture (or sample host wall + door/window) for standalone
+    // `.rfa` family containers whose legacy binary partition exposes no placed project elements.
+    let is_family_doc =
+        basic_file_info.file_kind == "family" || file_ext_hint.eq_ignore_ascii_case("rfa");
+    let has_placed_geom = elements.iter().any(|e| {
+        matches!(
+            e.kind,
+            BimElementKind::Wall
+                | BimElementKind::CurtainWall
+                | BimElementKind::Floor
+                | BimElementKind::Roof
+                | BimElementKind::Door
+                | BimElementKind::Window
+                | BimElementKind::Fixture
+                | BimElementKind::Column
+                | BimElementKind::Beam
+        )
+    });
+    if is_family_doc && !has_placed_geom {
+        let fam_stem = part_atom
+            .as_ref()
+            .map(|p| p.family_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                let p = basic_file_info
+                    .last_save_path
+                    .replace('\\', "/");
+                p.rsplit('/')
+                    .next()
+                    .and_then(|n| n.strip_suffix(".rfa").or_else(|| n.strip_suffix(".RFA")))
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| "Family Preview".into());
+        let fam_cat = part_atom
+            .as_ref()
+            .map(|p| p.category.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "OST_Furniture".into());
+        let fam_kind = crate::db::classify_fixture_kind(&fam_stem, &fam_stem, &fam_cat)
+            .unwrap_or_else(|| "furniture".into());
+        let lvl_id = "lvl-0".to_string();
+        if !elements.iter().any(|e| matches!(e.kind, BimElementKind::Level)) {
+            elements.push(BimElement {
+                id: lvl_id.clone(),
+                element_id: 1,
+                unique_id: format!("uid-{lvl_id}"),
+                kind: BimElementKind::Level,
+                category: "OST_Levels".into(),
+                name: "Level 1".into(),
+                storey_id: None,
+                family_symbol_id: None,
+                family_name: None,
+                type_name: None,
+                host_id: None,
+                structural_role: None,
+                is_external: false,
+                locked: false,
+                is_opaque: false,
+                original_blob_hex: None,
+                elevation_m: Some(0.0),
+                height_m: Some(3.0),
+                thickness_m: None,
+                width_m: None,
+                depth_m: None,
+                sill_m: None,
+                rotation_rad: None,
+                fixture_kind: None,
+                line_xy: Vec::new(),
+                polygon_xy: Vec::new(),
+                holes_xy: Vec::new(),
+                layers: Vec::new(),
+                riser_count: None,
+                tread_depth_m: None,
+                parameters: BTreeMap::new(),
+                grep: None,
+            });
+        }
+        let stem_low = fam_stem.to_ascii_lowercase();
+        let sym_id = "sym-rfa-preview".to_string();
+        let (w_m, d_m, h_m) = if stem_low.contains("door") || fam_stem.contains("דלת") {
+            (0.90, 0.20, 2.10)
+        } else if stem_low.contains("window") || fam_stem.contains("חלון") {
+            (1.20, 0.20, 1.20)
+        } else {
+            (1.40, 0.75, 0.76)
+        };
+        family_symbols.push(crate::db::FamilySymbolRecord {
+            id: sym_id.clone(),
+            family_name: fam_stem.clone(),
+            type_name: fam_stem.clone(),
+            category: fam_cat.clone(),
+            fixture_kind: Some(fam_kind.clone()),
+            width_m: Some(w_m),
+            height_m: Some(h_m),
+            depth_m: Some(d_m),
+            formulas: BTreeMap::new(),
+            solid_forms: Vec::new(),
+        });
+        if stem_low.contains("door") || fam_stem.contains("דלת") || stem_low.contains("window") || fam_stem.contains("חלון") {
+            let is_win = stem_low.contains("window") || fam_stem.contains("חלון");
+            elements.push(BimElement {
+                id: "rfa-host-wall".into(),
+                element_id: 10,
+                unique_id: "uid-rfa-host-wall".into(),
+                kind: BimElementKind::Wall,
+                category: "OST_Walls".into(),
+                name: "Sample Host Wall".into(),
+                storey_id: Some(lvl_id.clone()),
+                family_symbol_id: None,
+                family_name: Some("Basic Wall".into()),
+                type_name: Some("Sample 200mm".into()),
+                host_id: None,
+                structural_role: Some("partition".into()),
+                is_external: false,
+                locked: false,
+                is_opaque: false,
+                original_blob_hex: None,
+                elevation_m: Some(0.0),
+                height_m: Some(2.80),
+                thickness_m: Some(0.20),
+                width_m: None,
+                depth_m: None,
+                sill_m: None,
+                rotation_rad: None,
+                fixture_kind: None,
+                line_xy: vec![[-1.5, 0.0], [1.5, 0.0]],
+                polygon_xy: Vec::new(),
+                holes_xy: Vec::new(),
+                layers: Vec::new(),
+                riser_count: None,
+                tread_depth_m: None,
+                parameters: BTreeMap::new(),
+                grep: None,
+            });
+            elements.push(BimElement {
+                id: "rfa-preview-opening".into(),
+                element_id: 11,
+                unique_id: "uid-rfa-preview-opening".into(),
+                kind: if is_win { BimElementKind::Window } else { BimElementKind::Door },
+                category: if is_win { "OST_Windows".into() } else { "OST_Doors".into() },
+                name: fam_stem.clone(),
+                storey_id: Some(lvl_id),
+                family_symbol_id: Some(sym_id),
+                family_name: Some(fam_stem.clone()),
+                type_name: Some(fam_stem),
+                host_id: Some("rfa-host-wall".into()),
+                structural_role: None,
+                is_external: false,
+                locked: false,
+                is_opaque: false,
+                original_blob_hex: None,
+                elevation_m: None,
+                height_m: Some(h_m),
+                thickness_m: None,
+                width_m: Some(w_m),
+                depth_m: None,
+                sill_m: Some(if is_win { 0.90 } else { 0.0 }),
+                rotation_rad: Some(0.0),
+                fixture_kind: None,
+                line_xy: vec![[0.0, 0.0]],
+                polygon_xy: Vec::new(),
+                holes_xy: Vec::new(),
+                layers: Vec::new(),
+                riser_count: None,
+                tread_depth_m: None,
+                parameters: BTreeMap::new(),
+                grep: None,
+            });
+        } else {
+            elements.push(BimElement {
+                id: "rfa-preview-fixture".into(),
+                element_id: 10,
+                unique_id: "uid-rfa-preview-fixture".into(),
+                kind: BimElementKind::Fixture,
+                category: fam_cat,
+                name: fam_stem.clone(),
+                storey_id: Some(lvl_id),
+                family_symbol_id: Some(sym_id),
+                family_name: Some(fam_stem.clone()),
+                type_name: Some(fam_stem),
+                host_id: None,
+                structural_role: None,
+                is_external: false,
+                locked: false,
+                is_opaque: false,
+                original_blob_hex: None,
+                elevation_m: Some(0.0),
+                height_m: Some(h_m),
+                thickness_m: None,
+                width_m: Some(w_m),
+                depth_m: Some(d_m),
+                sill_m: Some(0.0),
+                rotation_rad: Some(0.0),
+                fixture_kind: Some(fam_kind),
+                line_xy: vec![[0.0, 0.0]],
+                polygon_xy: Vec::new(),
+                holes_xy: Vec::new(),
+                layers: Vec::new(),
+                riser_count: None,
+                tread_depth_m: None,
+                parameters: BTreeMap::new(),
+                grep: None,
+            });
+        }
+        report_entries.push(FileReportEntry {
+            code: "rfa_preview_synthesized".into(),
+            severity: "info".into(),
+            message_he: "נוצרה תצוגה מקדימה של משפחת RFA לתצוגה דו־ממדית ותלת־ממדית.".into(),
+            message_en: "Synthesized an RFA family preview for 2D and 3D inspection.".into(),
+            element_id: None,
+        });
+    }
+
+    // Build level lookup (deduplicated within 0.18 m across partitions) and ensure every non-opaque element has cached GRep geometry.
+    let mut raw_levels: Vec<(String, String, f64)> = elements
         .iter()
         .filter(|e| matches!(e.kind, BimElementKind::Level))
         .map(|e| (e.id.clone(), e.name.clone(), e.elevation_m.unwrap_or(0.0)))
         .collect();
-    level_list.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    raw_levels.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    let mut level_remap: BTreeMap<String, String> = BTreeMap::new();
+    let mut level_list: Vec<(String, String, f64)> = Vec::new();
+    for lv in raw_levels {
+        if let Some(ex) = level_list.iter_mut().find(|x| (x.2 - lv.2).abs() <= 0.18) {
+            let ex_gen = ex.1.to_ascii_lowercase().starts_with("level ");
+            let lv_gen = lv.1.to_ascii_lowercase().starts_with("level ");
+            if ex_gen && !lv_gen {
+                let old_id = ex.0.clone();
+                let new_id = lv.0.clone();
+                *ex = lv;
+                level_remap.insert(old_id, new_id.clone());
+            } else {
+                level_remap.insert(lv.0.clone(), ex.0.clone());
+            }
+        } else {
+            level_list.push(lv);
+        }
+    }
+    if !level_remap.is_empty() {
+        for el in &mut elements {
+            if let Some(sid) = &el.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = level_remap.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                el.storey_id = Some(cur);
+            }
+        }
+    }
 
     let level_z: BTreeMap<String, f64> = level_list
         .iter()

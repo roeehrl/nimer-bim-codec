@@ -38,11 +38,14 @@ pub const CAT_COLUMNS: i32 = -2_000_100;
 pub const CAT_STAIRS: i32 = -2_000_120;
 pub const CAT_RAILINGS: i32 = -2_000_126;
 pub const CAT_ROOMS: i32 = -2_000_160;
+pub const CAT_CURTAIN_PANELS: i32 = -2_000_170;
+pub const CAT_CURTAIN_MULLIONS: i32 = -2_000_171;
 pub const CAT_LEVELS: i32 = -2_000_240;
 pub const CAT_GRIDS: i32 = -2_000_530;
 pub const CAT_CASEWORK: i32 = -2_001_000;
 pub const CAT_PLUMBING: i32 = -2_001_160;
 pub const CAT_FRAMING: i32 = -2_001_320;
+pub const CAT_STRUCTURAL_COLUMNS: i32 = -2_001_330;
 pub const CAT_SPECIALITY: i32 = -2_001_350;
 
 /// Surgical patch instruction resolved for a real binary element.
@@ -80,6 +83,12 @@ pub struct HeaderInfo {
     pub bbox_m: Option<[f64; 6]>,
     /// Candidate element IDs referenced in this header (type/level/host).
     pub refs: Vec<u64>,
+    /// True when the record does not belong to a specific view (`owner_view == -1`).
+    pub owner_view_is_none: bool,
+    /// Record length of the header body (used to distinguish Level instances vs type rows).
+    pub body_len: usize,
+    /// Raw class/type flag slot at body[26..28].
+    pub class_tag: i16,
 }
 
 /// Metadata about a decoded real binary `Partitions/*` record for surgical patching.
@@ -288,7 +297,26 @@ fn build_from_s1_headers(
             continue;
         };
         if matches!(kind, BimElementKind::Level) {
-            let lbl = resolve_labels(h, &labels_by_eid)
+            if !h.owner_view_is_none || (!is_64bit && h.class_tag == -32768) {
+                continue;
+            }
+            let own_lbls: Vec<String> = labels_by_eid
+                .get(&h.eid)
+                .map(|v| {
+                    v.iter()
+                        .filter(|s| !is_datum_head_label(s))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            // Reject LevelType records whose own body explicitly carries a "* Head" symbol name.
+            if labels_by_eid
+                .get(&h.eid)
+                .is_some_and(|v| !v.is_empty() && v.iter().all(|s| is_datum_head_label(s)))
+            {
+                continue;
+            }
+            let lbl = own_lbls
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| format!("Level {}", levels.len() + 1));
@@ -355,8 +383,54 @@ fn build_from_s1_headers(
         }
     }
 
-    // Deduplicate levels cleanly and supplement from physical wall/room base_z clusters if missing.
+    // Deduplicate levels within 0.18 m elevation (preferring descriptive names over defaults)
+    // and prune distant unreferenced datum levels when physical elements exist.
+    let mut min_elem_z = f64::INFINITY;
+    let mut max_elem_z = f64::NEG_INFINITY;
+    for h in &physical_headers {
+        if let Some(bb) = h.bbox_m {
+            if matches!(
+                h.cat,
+                CAT_WALLS
+                    | CAT_DOORS
+                    | CAT_WINDOWS
+                    | CAT_FLOORS
+                    | CAT_ROOFS
+                    | CAT_ROOMS
+                    | CAT_STAIRS
+                    | CAT_FURNITURE
+                    | CAT_PLUMBING
+                    | CAT_CASEWORK
+                    | CAT_CURTAIN_PANELS
+            ) {
+                min_elem_z = min_elem_z.min(bb[2]);
+                max_elem_z = max_elem_z.max(bb[5]);
+            }
+        }
+    }
     levels.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    let mut dedup_levels: Vec<(u64, String, f64, Option<usize>)> = Vec::new();
+    for lv in levels {
+        let is_generic = is_generic_level_name(&lv.1);
+        if let Some(existing) = dedup_levels.iter_mut().find(|e| (e.2 - lv.2).abs() <= 0.18) {
+            if is_generic_level_name(&existing.1) && !is_generic {
+                *existing = lv;
+            }
+        } else {
+            dedup_levels.push(lv);
+        }
+    }
+    if min_elem_z.is_finite() && max_elem_z.is_finite() && dedup_levels.len() > 6 {
+        let filtered: Vec<_> = dedup_levels
+            .iter()
+            .filter(|lv| lv.2 >= min_elem_z - 1.0 && lv.2 <= max_elem_z + 4.5)
+            .cloned()
+            .collect();
+        if !filtered.is_empty() {
+            dedup_levels = filtered;
+        }
+    }
+    let levels = dedup_levels;
     let mut elements = Vec::new();
     let mut spans: BTreeMap<String, RealRecordSpan> = BTreeMap::new();
     let mut storey_elevs: Vec<(String, f64)> = Vec::new();
@@ -499,12 +573,29 @@ fn build_from_s1_headers(
 
         match kind {
             BimElementKind::Wall | BimElementKind::CurtainWall => {
-                let (a, b, thick) = if dx >= dy {
+                let is_diagonal = dx > 0.65 && dy > 0.65;
+                let (a, b, thick) = if is_diagonal {
+                    let parsed_t = parse_wall_thickness_m(&primary_name).unwrap_or(0.20);
+                    let diag_swap = blocks_by_eid
+                        .get(&h.eid)
+                        .is_some_and(|&(_, bs, be, _)| {
+                            detect_diagonal_flip(&data[bs..be], [x0, y0, x1, y1], ox, oy)
+                        });
+                    if diag_swap {
+                        ([x0, y1], [x1, y0], parsed_t)
+                    } else {
+                        ([x0, y0], [x1, y1], parsed_t)
+                    }
+                } else if dx >= dy {
                     let cy = (y0 + y1) * 0.5;
-                    ([x0, cy], [x1, cy], dy.clamp(0.05, 1.20))
+                    let t = parse_wall_thickness_m(&primary_name)
+                        .unwrap_or_else(|| dy.clamp(0.05, 0.80));
+                    ([x0, cy], [x1, cy], t.clamp(0.05, 0.80))
                 } else {
                     let cx = (x0 + x1) * 0.5;
-                    ([cx, y0], [cx, y1], dx.clamp(0.05, 1.20))
+                    let t = parse_wall_thickness_m(&primary_name)
+                        .unwrap_or_else(|| dx.clamp(0.05, 0.80));
+                    ([cx, y0], [cx, y1], t.clamp(0.05, 0.80))
                 };
                 let height = dz.clamp(0.30, 25.0);
                 el.line_xy = vec![a, b];
@@ -680,7 +771,7 @@ fn build_from_s1_headers(
             },
         );
         elements.push(el);
-        if elements.len() >= 1_500 {
+        if elements.len() >= 25_000 {
             break;
         }
     }
@@ -1046,10 +1137,6 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
         } else {
             i32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as i64
         };
-        if eid_i == -1 {
-            last_good_end = pos + id_sz;
-            break;
-        }
         let rlen = u32::from_le_bytes([
             data[pos + id_sz],
             data[pos + id_sz + 1],
@@ -1094,6 +1181,21 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
                 let cat = i32::from_le_bytes([body[6], body[7], body[8], body[9]]);
                 let (bbox_off, bbox_m) = extract_header_bbox_m(body, body_start, is_64bit);
                 let refs = extract_header_refs(body, is_64bit);
+                let owner_view_is_none = if is_64bit {
+                    body.len() < 22
+                        || i64::from_le_bytes([
+                            body[14], body[15], body[16], body[17], body[18], body[19], body[20],
+                            body[21],
+                        ]) == -1
+                } else {
+                    body.len() < 14
+                        || i32::from_le_bytes([body[10], body[11], body[12], body[13]]) == -1
+                };
+                let class_tag = if body.len() >= 28 {
+                    i16::from_le_bytes([body[26], body[27]])
+                } else {
+                    0
+                };
                 out.push(HeaderInfo {
                     eid: eid_i as u64,
                     cat,
@@ -1102,6 +1204,9 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
                     bbox_off,
                     bbox_m,
                     refs,
+                    owner_view_is_none,
+                    body_len: body.len(),
+                    class_tag,
                 });
             }
             pos = next_pos;
@@ -1109,28 +1214,62 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
             continue;
         }
 
-        // Resync on `[hdr_magic][0x0000]` strictly past the current record within the next 4 KB.
-        let search_end = (pos + 4096).min(data.len().saturating_sub(id_sz + 10));
+        // Resync on `hdr_magic` within 64 KB first, then fall back to forward chunk search
+        // across the rest of the stream so multi-chunk partitions are read completely.
+        let fast_end = (pos + 65_536).min(data.len().saturating_sub(id_sz + 10));
         let mut resynced = false;
-        let mut scan = pos + id_sz + 5;
-        while scan < search_end {
-            if data[scan..scan + 4] == hdr_magic && scan >= id_sz + 4 {
-                let cand_pos = scan - id_sz - 4;
-                if cand_pos > pos {
-                    let cand_rlen = u32::from_le_bytes([
-                        data[cand_pos + id_sz],
-                        data[cand_pos + id_sz + 1],
-                        data[cand_pos + id_sz + 2],
-                        data[cand_pos + id_sz + 3],
-                    ]) as usize;
-                    if (16..=200_000).contains(&cand_rlen) {
-                        pos = cand_pos;
-                        resynced = true;
-                        break;
+        let scan_start = pos + id_sz + 5;
+        for search_limit in [fast_end, data.len().saturating_sub(id_sz + 10)] {
+            if scan_start >= search_limit {
+                continue;
+            }
+            let mut scan = scan_start;
+            while let Some(rel) = data[scan..search_limit]
+                .windows(4)
+                .position(|w| w == hdr_magic)
+            {
+                let mpos = scan + rel;
+                if mpos >= id_sz + 4 {
+                    let cand_pos = mpos - id_sz - 4;
+                    if cand_pos > pos {
+                        let cand_rlen = u32::from_le_bytes([
+                            data[cand_pos + id_sz],
+                            data[cand_pos + id_sz + 1],
+                            data[cand_pos + id_sz + 2],
+                            data[cand_pos + id_sz + 3],
+                        ]) as usize;
+                        if (16..=200_000).contains(&cand_rlen) {
+                            let ta = cand_pos + id_sz + cand_rlen;
+                            let tb = cand_pos + id_sz + 4 + cand_rlen;
+                            let tail_ok = (ta + 4 <= data.len()
+                                && u32::from_le_bytes([
+                                    data[ta],
+                                    data[ta + 1],
+                                    data[ta + 2],
+                                    data[ta + 3],
+                                ]) as usize
+                                    == cand_rlen)
+                                || (tb + 4 <= data.len()
+                                    && u32::from_le_bytes([
+                                        data[tb],
+                                        data[tb + 1],
+                                        data[tb + 2],
+                                        data[tb + 3],
+                                    ]) as usize
+                                        == cand_rlen);
+                            if tail_ok {
+                                pos = cand_pos;
+                                resynced = true;
+                                break;
+                            }
+                        }
                     }
                 }
+                scan = mpos + 4;
             }
-            scan += 1;
+            if resynced {
+                break;
+            }
         }
         if !resynced {
             break;
@@ -1167,9 +1306,17 @@ fn extract_header_bbox_m(
 fn valid_bbox_ft(slice: &[u8]) -> Option<[f64; 6]> {
     let mut b = [0.0f64; 6];
     for (i, slot) in b.iter_mut().enumerate() {
-        let v = read_f64_le(slice, i * 8);
-        if !v.is_finite() || v.abs() > 50_000.0 || (v != 0.0 && v.abs() < 1e-4) {
+        let mut v = read_f64_le(slice, i * 8);
+        if !v.is_finite() || v.abs() > 50_000.0 {
             return None;
+        }
+        if v.abs() < 1e-8 {
+            v = 0.0;
+        } else {
+            let exp = (v.to_bits() >> 52) & 0x7FF;
+            if !(975..=1042).contains(&exp) {
+                return None;
+            }
         }
         *slot = v;
     }
@@ -1247,7 +1394,7 @@ fn walk_framed_blocks(
     let id_sz = if is_64bit { 8 } else { 4 };
     let mut pos = start_pos;
     let n = data.len();
-    while pos + 12 <= n && out.len() < 120_000 {
+    while pos + 12 <= n && out.len() < 250_000 {
         let rlen =
             u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         if (12..=512_000).contains(&rlen) && pos + 4 + rlen + 4 <= n {
@@ -1314,11 +1461,14 @@ fn is_known_category(cat: i32) -> bool {
             | CAT_STAIRS
             | CAT_RAILINGS
             | CAT_ROOMS
+            | CAT_CURTAIN_PANELS
+            | CAT_CURTAIN_MULLIONS
             | CAT_LEVELS
             | CAT_GRIDS
             | CAT_CASEWORK
             | CAT_PLUMBING
             | CAT_FRAMING
+            | CAT_STRUCTURAL_COLUMNS
             | CAT_SPECIALITY
     )
 }
@@ -1334,8 +1484,8 @@ fn category_to_kind(cat: i32) -> Option<BimElementKind> {
         CAT_STAIRS => Some(BimElementKind::Stair),
         CAT_RAILINGS => Some(BimElementKind::Railing),
         CAT_DOORS => Some(BimElementKind::Door),
-        CAT_WINDOWS => Some(BimElementKind::Window),
-        CAT_COLUMNS => Some(BimElementKind::Column),
+        CAT_WINDOWS | CAT_CURTAIN_PANELS => Some(BimElementKind::Window),
+        CAT_COLUMNS | CAT_STRUCTURAL_COLUMNS => Some(BimElementKind::Column),
         CAT_FRAMING => Some(BimElementKind::Beam),
         CAT_ROOMS => Some(BimElementKind::Room),
         CAT_FURNITURE | CAT_PLUMBING | CAT_CASEWORK | CAT_SPECIALITY => {
@@ -1357,7 +1507,10 @@ fn category_name(cat: i32) -> &'static str {
         CAT_RAILINGS => "OST_StairsRailing",
         CAT_DOORS => "OST_Doors",
         CAT_WINDOWS => "OST_Windows",
+        CAT_CURTAIN_PANELS => "OST_CurtainWallPanels",
+        CAT_CURTAIN_MULLIONS => "OST_CurtainWallMullions",
         CAT_COLUMNS => "OST_Columns",
+        CAT_STRUCTURAL_COLUMNS => "OST_StructuralColumns",
         CAT_FRAMING => "OST_StructuralFraming",
         CAT_ROOMS => "OST_Rooms",
         CAT_FURNITURE => "OST_Furniture",
@@ -1366,6 +1519,77 @@ fn category_name(cat: i32) -> &'static str {
         CAT_SPECIALITY => "OST_SpecialityEquipment",
         _ => "UnknownOpaque",
     }
+}
+
+fn is_datum_head_label(s: &str) -> bool {
+    let low = s.trim().to_ascii_lowercase();
+    low.ends_with(" head")
+        || low.contains("level head")
+        || low.contains("section head")
+        || low.contains("callout head")
+        || low.contains("8mm head")
+        || low.contains("1/4\" head")
+}
+
+fn is_generic_level_name(s: &str) -> bool {
+    let t = s.trim().to_ascii_lowercase();
+    t.starts_with("level ") && t[6..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn parse_wall_thickness_m(name: &str) -> Option<f64> {
+    let low = name.to_ascii_lowercase();
+    let mut cur = String::new();
+    let bytes = low.as_bytes();
+    for (i, ch) in low.char_indices() {
+        if ch.is_ascii_digit() || ch == '.' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            if let Ok(v) = cur.parse::<f64>() {
+                let tail = &low[i..];
+                if (tail.starts_with("mm") || tail.starts_with(" mm")) && (50.0..=800.0).contains(&v)
+                {
+                    return Some((v / 1000.0 * 1000.0).round() / 1000.0);
+                }
+                if (tail.starts_with("cm")
+                    || tail.starts_with(" cm")
+                    || tail.starts_with("ס\"מ")
+                    || tail.starts_with(" ס\"מ"))
+                    && (5.0..=80.0).contains(&v)
+                {
+                    return Some((v / 100.0 * 1000.0).round() / 1000.0);
+                }
+                if tail.starts_with('"') && (2.0..=30.0).contains(&v) {
+                    return Some((v * 0.0254 * 1000.0).round() / 1000.0);
+                }
+            }
+            cur.clear();
+        }
+    }
+    let _ = bytes;
+    None
+}
+
+fn detect_diagonal_flip(body: &[u8], bb: [f64; 4], ox: f64, oy: f64) -> bool {
+    let lim = body.len().min(4096);
+    let mut hit_main = 0u32;
+    let mut hit_anti = 0u32;
+    let [x0, y0, x1, y1] = bb;
+    let tol = 0.65;
+    let mut o = 0usize;
+    while o + 16 <= lim {
+        let px = ft_to_m(read_f64_le(body, o)) - ox;
+        let py = ft_to_m(read_f64_le(body, o + 8)) - oy;
+        if px.is_finite() && py.is_finite() {
+            if (px - x0).hypot(py - y0) < tol || (px - x1).hypot(py - y1) < tol {
+                hit_main += 1;
+            }
+            if (px - x0).hypot(py - y1) < tol || (px - x1).hypot(py - y0) < tol {
+                hit_anti += 1;
+            }
+        }
+        o += 4;
+    }
+    hit_anti > hit_main
 }
 
 fn default_kind_label(kind: &BimElementKind, eid: u64) -> String {
