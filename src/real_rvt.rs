@@ -213,12 +213,67 @@ pub fn decode_real_partition_table(raw: &[u8]) -> Vec<PartitionTableEntry> {
     out
 }
 
+/// Cross-partition label and element-reference graph gathered in pass 1.
+#[derive(Debug, Clone, Default)]
+pub struct GlobalLabelGraph {
+    pub labels_by_eid: BTreeMap<u64, Vec<String>>,
+    pub refs_by_eid: BTreeMap<u64, Vec<u64>>,
+}
+
+/// Pass 1: collect clean UTF-16LE labels and `ElemTable`-validated header references from a
+/// partition stream, then immediately drop the inflated buffer to keep memory bounded.
+pub fn prescan_real_partition_labels(
+    raw: &[u8],
+    is_64bit: bool,
+    valid_eids: Option<&BTreeSet<u64>>,
+    graph: &mut GlobalLabelGraph,
+) {
+    let Some(stream) = decode_multi_member_deflate(raw, MAX_PART_INFLATE) else {
+        return;
+    };
+    let data = &stream.inflated;
+    if data.len() < 32 {
+        return;
+    }
+    let (headers, s2_ranges) = scan_section1_headers(data, is_64bit, valid_eids);
+    let has_s1_headers = headers.len() >= 4;
+    let blocks = if has_s1_headers {
+        walk_framed_blocks_in_ranges(data, &s2_ranges, is_64bit)
+    } else {
+        walk_framed_blocks(data, 0, is_64bit)
+    };
+    for &(eid, _fs, bstart, bend, _fe) in &blocks {
+        let lbls = extract_clean_labels(&data[bstart..bend]);
+        if !lbls.is_empty() {
+            graph.labels_by_eid.entry(eid).or_insert(lbls);
+        }
+    }
+    for h in headers {
+        if !h.refs.is_empty() {
+            graph.refs_by_eid.entry(h.eid).or_insert(h.refs);
+        }
+    }
+}
+
 /// Decode a real binary `Partitions/*` stream into structured `BimElement`s and record spans.
 pub fn decode_real_partition(
     raw: &[u8],
     stream_path: &str,
     format_year: u16,
     is_64bit: bool,
+) -> Option<DecodedRealPartition> {
+    decode_real_partition_with_graph(raw, stream_path, format_year, is_64bit, None, None)
+}
+
+/// Decode a real binary `Partitions/*` stream using an optional `ElemTable` ID allow-list
+/// and cross-partition label graph so instance types, families, and rooms resolve accurately.
+pub fn decode_real_partition_with_graph(
+    raw: &[u8],
+    stream_path: &str,
+    format_year: u16,
+    is_64bit: bool,
+    valid_eids: Option<&BTreeSet<u64>>,
+    global_graph: Option<&GlobalLabelGraph>,
 ) -> Option<DecodedRealPartition> {
     let stream = decode_multi_member_deflate(raw, MAX_PART_INFLATE)?;
     let data = &stream.inflated;
@@ -233,7 +288,7 @@ pub fn decode_real_partition(
         .unwrap_or(0);
 
     // 1. Parse Section 1 (`ElemRecHeader`) with resync on header magic + 48B 3D world BBoxes.
-    let (headers, s2_ranges) = scan_section1_headers(data, is_64bit);
+    let (headers, s2_ranges) = scan_section1_headers(data, is_64bit, valid_eids);
     let has_s1_headers = headers.len() >= 4;
 
     // 2. Walk self-framed `[eid][hash][rlen][body][rlen]` blocks across all Section 2 ranges.
@@ -255,6 +310,7 @@ pub fn decode_real_partition(
             is_64bit,
             &headers,
             &blocks,
+            global_graph,
         );
     }
 
@@ -270,6 +326,7 @@ fn build_from_s1_headers(
     is_64bit: bool,
     headers: &[HeaderInfo],
     blocks: &[(u64, usize, usize, usize, usize)],
+    global_graph: Option<&GlobalLabelGraph>,
 ) -> Option<DecodedRealPartition> {
     // Index Section 2 body blocks by element id for O(1) lookup.
     let mut blocks_by_eid: BTreeMap<u64, (usize, usize, usize, usize)> = BTreeMap::new();
@@ -336,7 +393,7 @@ fn build_from_s1_headers(
             physical_headers.push(h);
         } else {
             // Type / family symbol entry (no placed 3D world bbox).
-            let lbls = resolve_labels(h, &labels_by_eid);
+            let lbls = resolve_labels(h, &labels_by_eid, global_graph);
             if let Some(tname) = lbls.first() {
                 if family_symbols.len() < 512 {
                     family_symbols.push(FamilySymbolRecord {
@@ -519,7 +576,7 @@ fn build_from_s1_headers(
 
     // Emit physical placed elements with true world-space coordinates.
     let mut wall_bboxes: Vec<(String, String, [f64; 4])> = Vec::new();
-    let mut opening_bbox_xy: BTreeMap<String, (f64, f64)> = BTreeMap::new();
+    let mut opening_bbox_xy: BTreeMap<String, (f64, f64, Option<f64>)> = BTreeMap::new();
     let ox = survey_offset_m[0];
     let oy = survey_offset_m[1];
 
@@ -597,7 +654,11 @@ fn build_from_s1_headers(
             }
         }
         let id = format!("bim-{partition_id}-{eid}", eid = h.eid);
-        let lbls = resolve_labels(h, &labels_by_eid);
+        let lbls = if matches!(kind, BimElementKind::Room) {
+            resolve_labels(h, &labels_by_eid, None)
+        } else {
+            resolve_labels(h, &labels_by_eid, global_graph)
+        };
         let (primary_name, room_number) = if matches!(kind, BimElementKind::Room) {
             pick_room_name_and_number(&lbls, h.eid)
         } else {
@@ -618,6 +679,12 @@ fn build_from_s1_headers(
                 None
             }
         });
+        let s2_placement = blocks_by_eid
+            .get(&h.eid)
+            .filter(|_| is_64bit)
+            .map(|&(_, bs, be, _)| {
+                extract_s2_instance_placement(&data[bs..be], [x0, y0, z0, x1, y1, z1], ox, oy)
+            });
 
         let (storey_id, level_elev) = nearest_storey(&storey_elevs, z0);
         let mut el = make_base_elem(
@@ -721,21 +788,67 @@ fn build_from_s1_headers(
                 wall_bboxes.push((id.clone(), storey_id.clone(), [x0, y0, x1, y1]));
             }
             BimElementKind::Door | BimElementKind::Window => {
-                let cx = (x0 + x1) * 0.5;
-                let cy = (y0 + y1) * 0.5;
-                let w = dx.max(dy).clamp(0.35, 6.0);
-                let h_m = dz.clamp(0.35, 5.0);
-                let sill = (z0 - level_elev).max(0.0);
+                let (cx, cy, tdx, tdy, tz0, tz1, facing_xy, hand_xy) =
+                    if let Some(pl) = &s2_placement {
+                        let tbb = pl.tight_bb_m.unwrap_or([x0, y0, z0, x1, y1, z1]);
+                        let ins = pl
+                            .insert_xy
+                            .unwrap_or([(tbb[0] + tbb[3]) * 0.5, (tbb[1] + tbb[4]) * 0.5]);
+                        (
+                            ins[0],
+                            ins[1],
+                            (tbb[3] - tbb[0]).max(0.05),
+                            (tbb[4] - tbb[1]).max(0.05),
+                            tbb[2],
+                            tbb[5],
+                            pl.facing_xy,
+                            pl.hand_xy,
+                        )
+                    } else {
+                        ((x0 + x1) * 0.5, (y0 + y1) * 0.5, dx, dy, z0, z1, None, None)
+                    };
+                let explicit_w = lbls
+                    .iter()
+                    .find_map(|s| parse_opening_width_from_label_m(s));
+                let w = explicit_w.unwrap_or_else(|| {
+                    if matches!(kind, BimElementKind::Door) && tdx > 0.65 && tdy > 0.65 {
+                        tdx.min(tdy).clamp(0.55, 2.40)
+                    } else {
+                        tdx.max(tdy).clamp(0.45, 6.0)
+                    }
+                });
+                let h_m = (tz1 - tz0).max(0.35).clamp(0.35, 5.0);
+                let sill = (tz0 - level_elev).max(0.0);
                 el.line_xy = vec![[cx, cy]];
                 el.width_m = Some(w);
                 el.height_m = Some(h_m);
                 el.sill_m = Some(sill);
-                el.rotation_rad = Some(if dy > dx {
+                let rot_init = if let Some(hv) = hand_xy {
+                    hv[1].atan2(hv[0])
+                } else if tdy > tdx {
                     std::f64::consts::FRAC_PI_2
                 } else {
                     0.0
-                });
-                opening_bbox_xy.insert(id.clone(), (dx, dy));
+                };
+                el.rotation_rad = Some(rot_init);
+                if let Some(fv) = facing_xy {
+                    el.parameters
+                        .insert("facing_xy".into(), serde_json::json!(fv));
+                }
+                if let Some(hv) = hand_xy {
+                    el.parameters
+                        .insert("hand_xy".into(), serde_json::json!(hv));
+                }
+                if is_mamad
+                    || lbls.iter().any(|s| {
+                        let lo = s.to_ascii_lowercase();
+                        lo.contains("mmd") || lo.contains("4422") || s.contains("הדף")
+                    })
+                {
+                    el.parameters
+                        .insert("is_blast".into(), serde_json::json!(true));
+                }
+                opening_bbox_xy.insert(id.clone(), (tdx, tdy, explicit_w));
                 // Match host wall by XY overlap on same storey.
                 el.host_id = wall_bboxes
                     .iter()
@@ -788,25 +901,34 @@ fn build_from_s1_headers(
                 el.height_m = Some(dz.clamp(0.85, 1.50));
             }
             BimElementKind::Fixture | BimElementKind::Column | BimElementKind::Beam => {
-                let cx = (x0 + x1) * 0.5;
-                let cy = (y0 + y1) * 0.5;
-                let fkind = classify_fixture_kind(
+                let (fx0, fy0, fz0, fx1, fy1, fz1, hand_xy) = if let Some(pl) = &s2_placement {
+                    let tbb = pl.tight_bb_m.unwrap_or([x0, y0, z0, x1, y1, z1]);
+                    (tbb[0], tbb[1], tbb[2], tbb[3], tbb[4], tbb[5], pl.hand_xy)
+                } else {
+                    (x0, y0, z0, x1, y1, z1, None)
+                };
+                let cx = (fx0 + fx1) * 0.5;
+                let cy = (fy0 + fy1) * 0.5;
+                let fdx = (fx1 - fx0).max(0.15).clamp(0.15, 12.0);
+                let fdy = (fy1 - fy0).max(0.15).clamp(0.15, 12.0);
+                let h_m = (fz1 - fz0).max(0.15).clamp(0.15, 8.0);
+                let rot_rad = hand_xy.map(|hv| hv[1].atan2(hv[0])).unwrap_or(0.0);
+                let (w, d) = if rot_rad.sin().abs() > 0.707 {
+                    (fdy, fdx)
+                } else {
+                    (fdx, fdy)
+                };
+                let fkind = classify_fixture_with_category(
+                    &lbls,
                     fam_name.as_deref().unwrap_or(""),
                     &primary_name,
                     &el.category,
-                )
-                .unwrap_or_else(|| {
-                    if matches!(kind, BimElementKind::Column) {
-                        "column".into()
-                    } else if matches!(kind, BimElementKind::Beam) {
-                        "beam".into()
-                    } else {
-                        "furniture".into()
-                    }
-                });
-                let w = dx.clamp(0.15, 12.0);
-                let d = dy.clamp(0.15, 12.0);
-                let h_m = dz.clamp(0.15, 8.0);
+                    h.cat,
+                    w,
+                    d,
+                    h_m,
+                    &kind,
+                );
                 let mat = if fkind == "column" || fkind == "beam" {
                     "concrete"
                 } else {
@@ -818,10 +940,10 @@ fn build_from_s1_headers(
                 el.width_m = Some(w);
                 el.depth_m = Some(d);
                 el.height_m = Some(h_m);
-                el.sill_m = Some((z0 - level_elev).max(0.0));
-                el.rotation_rad = Some(0.0);
-                let poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-                el.grep = Some(extrude_polygon_prism(&poly, z0, z1, mat));
+                el.sill_m = Some((fz0 - level_elev).max(0.0));
+                el.rotation_rad = Some(rot_rad);
+                let poly = [[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]];
+                el.grep = Some(extrude_polygon_prism(&poly, fz0, fz1, mat));
             }
             _ => continue,
         }
@@ -891,7 +1013,7 @@ fn build_from_s1_headers(
                         .iter()
                         .filter(|(_, wsid, _, _)| wsid == sid)
                         .map(|(wid, _, a, b)| (wid, dist_point_to_segment(pt, *a, *b)))
-                        .filter(|(_, d)| *d <= 0.55)
+                        .filter(|(_, d)| *d <= 0.65)
                         .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
                         .map(|(wid, _)| wid.clone());
                 }
@@ -899,10 +1021,11 @@ fn build_from_s1_headers(
                     if let Some(&(wa, wb)) = wall_segs_by_id.get(hid) {
                         let rot = (wb[1] - wa[1]).atan2(wb[0] - wa[0]);
                         el.rotation_rad = Some(rot);
-                        if let Some(&(odx, ody)) = opening_bbox_xy.get(&el.id) {
+                        if let Some(&(odx, ody, explicit_w)) = opening_bbox_xy.get(&el.id) {
                             let ux = rot.cos().abs();
                             let uy = rot.sin().abs();
-                            el.width_m = Some((odx * ux + ody * uy).clamp(0.40, 6.0));
+                            let proj_w = (odx * ux + ody * uy).clamp(0.45, 6.0);
+                            el.width_m = Some(explicit_w.unwrap_or(proj_w));
                         }
                     }
                 }
@@ -1189,7 +1312,11 @@ pub fn patch_real_partition_stream(
 /// Walk Section 1 `ElemRecHeader` entries with resync on the constant record magic word.
 /// Returns deduplicated headers (keeping the last occurrence per element ID) and all Section 2
 /// byte ranges sitting between or after Section 1 chunks.
-fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, Vec<(usize, usize)>) {
+fn scan_section1_headers(
+    data: &[u8],
+    is_64bit: bool,
+    valid_eids: Option<&BTreeSet<u64>>,
+) -> (Vec<HeaderInfo>, Vec<(usize, usize)>) {
     let mut out = Vec::new();
     let mut s2_ranges = Vec::new();
     let id_sz = if is_64bit { 8 } else { 4 };
@@ -1276,7 +1403,8 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, Vec<(
             if body.len() >= 10 && body[0..4] == hdr_magic {
                 let cat = i32::from_le_bytes([body[6], body[7], body[8], body[9]]);
                 let (bbox_off, bbox_m) = extract_header_bbox_m(body, body_start, is_64bit);
-                let refs = extract_header_refs(body, is_64bit);
+                let bbox_rel = bbox_off.map(|bo| bo.saturating_sub(body_start));
+                let refs = extract_header_refs(body, bbox_rel, is_64bit, valid_eids);
                 let owner_view_is_none = if is_64bit {
                     body.len() < 22
                         || i64::from_le_bytes([
@@ -1452,12 +1580,51 @@ fn bbox_ft_to_m(b: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-fn extract_header_refs(body: &[u8], is_64bit: bool) -> Vec<u64> {
+fn extract_header_refs(
+    body: &[u8],
+    bbox_rel: Option<usize>,
+    is_64bit: bool,
+    valid_eids: Option<&BTreeSet<u64>>,
+) -> Vec<u64> {
     let mut refs = Vec::new();
     let stride = if is_64bit { 8 } else { 4 };
-    let lim = body.len().min(96);
+    let lim = body.len().min(360);
+    let bb_start = bbox_rel.unwrap_or(usize::MAX);
+    let bb_end = bb_start.saturating_add(48);
+    if let Some(set) = valid_eids.filter(|s| !s.is_empty()) {
+        let mut o = 10usize;
+        while o + stride <= lim && refs.len() < 24 {
+            if o >= bb_start && o < bb_end {
+                o = bb_end;
+                continue;
+            }
+            let v = if is_64bit {
+                u64::from_le_bytes([
+                    body[o],
+                    body[o + 1],
+                    body[o + 2],
+                    body[o + 3],
+                    body[o + 4],
+                    body[o + 5],
+                    body[o + 6],
+                    body[o + 7],
+                ])
+            } else {
+                u32::from_le_bytes([body[o], body[o + 1], body[o + 2], body[o + 3]]) as u64
+            };
+            if v > 10 && v < 100_000_000 && set.contains(&v) && !refs.contains(&v) {
+                refs.push(v);
+            }
+            o += 2;
+        }
+        return refs;
+    }
     let mut o = 10usize;
-    while o + stride <= lim && refs.len() < 8 {
+    while o + stride <= lim && refs.len() < 12 {
+        if o >= bb_start && o < bb_end {
+            o = bb_end;
+            continue;
+        }
         let v = if is_64bit {
             u64::from_le_bytes([
                 body[o],
@@ -1480,20 +1647,250 @@ fn extract_header_refs(body: &[u8], is_64bit: bool) -> Vec<u64> {
     refs
 }
 
-fn resolve_labels(h: &HeaderInfo, labels_by_eid: &BTreeMap<u64, Vec<String>>) -> Vec<String> {
-    if let Some(lbls) = labels_by_eid.get(&h.eid) {
-        if !lbls.is_empty() {
-            return lbls.clone();
+fn resolve_labels(
+    h: &HeaderInfo,
+    labels_by_eid: &BTreeMap<u64, Vec<String>>,
+    global_graph: Option<&GlobalLabelGraph>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let push_unique = |dst: &mut Vec<String>, src: &[String]| {
+        for s in src {
+            if dst.len() >= 4 {
+                break;
+            }
+            if !dst.iter().any(|e| e == s) {
+                dst.push(s.clone());
+            }
         }
+    };
+    if let Some(lbls) = labels_by_eid.get(&h.eid) {
+        push_unique(&mut out, lbls);
     }
-    for r in &h.refs {
-        if let Some(lbls) = labels_by_eid.get(r) {
-            if !lbls.is_empty() {
-                return lbls.clone();
+    if let Some(g) = global_graph {
+        if out.is_empty() {
+            if let Some(lbls) = g.labels_by_eid.get(&h.eid) {
+                push_unique(&mut out, lbls);
+            }
+        }
+        for r in &h.refs {
+            if out.len() >= 4 {
+                break;
+            }
+            if let Some(lbls) = labels_by_eid.get(r).or_else(|| g.labels_by_eid.get(r)) {
+                push_unique(&mut out, lbls);
+            }
+        }
+        if out.len() < 2 {
+            for r in &h.refs {
+                if out.len() >= 4 {
+                    break;
+                }
+                if let Some(r2s) = g.refs_by_eid.get(r) {
+                    for r2 in r2s {
+                        if out.len() >= 4 {
+                            break;
+                        }
+                        if let Some(lbls) =
+                            labels_by_eid.get(r2).or_else(|| g.labels_by_eid.get(r2))
+                        {
+                            push_unique(&mut out, lbls);
+                        }
+                    }
+                }
+            }
+        }
+    } else if out.is_empty() {
+        for r in &h.refs {
+            if let Some(lbls) = labels_by_eid.get(r) {
+                push_unique(&mut out, lbls);
+                if out.len() >= 4 {
+                    break;
+                }
             }
         }
     }
-    Vec::new()
+    out
+}
+
+#[derive(Debug, Clone, Default)]
+struct S2InstancePlacement {
+    tight_bb_m: Option<[f64; 6]>,
+    insert_xy: Option<[f64; 2]>,
+    facing_xy: Option<[f64; 2]>,
+    hand_xy: Option<[f64; 2]>,
+}
+
+fn extract_s2_instance_placement(
+    s2_body: &[u8],
+    s1_bb_m: [f64; 6],
+    ox: f64,
+    oy: f64,
+) -> S2InstancePlacement {
+    let mut pl = S2InstancePlacement::default();
+    if s2_body.len() < 284 {
+        return pl;
+    }
+    if let Some(tbb_ft) = valid_bbox_ft(&s2_body[80..128]) {
+        let mut tbb = bbox_ft_to_m(tbb_ft);
+        tbb[0] -= ox;
+        tbb[3] -= ox;
+        tbb[1] -= oy;
+        tbb[4] -= oy;
+        let close = tbb[0] >= s1_bb_m[0] - 0.8
+            && tbb[3] <= s1_bb_m[3] + 0.8
+            && tbb[1] >= s1_bb_m[1] - 0.8
+            && tbb[4] <= s1_bb_m[4] + 0.8;
+        if close {
+            pl.tight_bb_m = Some(tbb);
+        }
+    }
+    let ix = ft_to_m(read_f64_le(s2_body, 260)) - ox;
+    let iy = ft_to_m(read_f64_le(s2_body, 268)) - oy;
+    if ix.is_finite()
+        && iy.is_finite()
+        && ix >= s1_bb_m[0] - 0.5
+        && ix <= s1_bb_m[3] + 0.5
+        && iy >= s1_bb_m[1] - 0.5
+        && iy <= s1_bb_m[4] + 0.5
+    {
+        pl.insert_xy = Some([ix, iy]);
+    }
+    let mut o = 176usize;
+    let lim = 240usize.min(s2_body.len().saturating_sub(24));
+    while o <= lim {
+        let vx = read_f64_le(s2_body, o);
+        let vy = read_f64_le(s2_body, o + 8);
+        let vz = read_f64_le(s2_body, o + 16);
+        if vx.is_finite() && vy.is_finite() && vz.is_finite() && vz.abs() < 0.05 {
+            let norm2 = vx * vx + vy * vy + vz * vz;
+            if (norm2 - 1.0).abs() < 1e-4 {
+                let v = [vx, vy];
+                if pl.facing_xy.is_none() {
+                    pl.facing_xy = Some(v);
+                    o += 24;
+                    continue;
+                } else if let Some(fv) = pl.facing_xy {
+                    if (fv[0] * v[0] + fv[1] * v[1]).abs() < 0.15 {
+                        pl.hand_xy = Some(v);
+                        break;
+                    }
+                }
+            }
+        }
+        o += 4;
+    }
+    pl
+}
+
+fn parse_opening_width_from_label_m(label: &str) -> Option<f64> {
+    let bytes = label.as_bytes();
+    for i in 0..bytes.len() {
+        if matches!(bytes[i], b'/' | b'\\' | b'*' | b'x' | b'X') {
+            let mut l = i;
+            while l > 0 && bytes[l - 1].is_ascii_digit() {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < bytes.len() && bytes[r].is_ascii_digit() {
+                r += 1;
+            }
+            if l < i && i + 1 < r {
+                if let Ok(cm) = label[l..i].parse::<f64>() {
+                    if (50.0..=320.0).contains(&cm) {
+                        return Some((cm / 100.0 * 1000.0).round() / 1000.0);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_fixture_with_category(
+    lbls: &[String],
+    fam_name: &str,
+    primary_name: &str,
+    category: &str,
+    cat_id: i32,
+    w: f64,
+    d: f64,
+    h_m: f64,
+    kind: &BimElementKind,
+) -> String {
+    if matches!(kind, BimElementKind::Column) {
+        return "column".into();
+    }
+    if matches!(kind, BimElementKind::Beam) {
+        return "beam".into();
+    }
+    if let Some(fk) = classify_fixture_kind(fam_name, primary_name, category) {
+        return fk;
+    }
+    let joined = lbls.join(" ").to_ascii_lowercase();
+    let joined_he = lbls.join(" ");
+    match cat_id {
+        CAT_PLUMBING => {
+            if joined.contains("sink")
+                || joined.contains("basin")
+                || joined.contains("tap")
+                || joined_he.contains("כיור")
+            {
+                "sink".into()
+            } else if joined.contains("shower") || joined_he.contains("מקלח") {
+                "shower".into()
+            } else if joined.contains("bath")
+                || joined.contains("tub")
+                || joined_he.contains("אמבט")
+            {
+                "bath".into()
+            } else {
+                "toilet".into()
+            }
+        }
+        CAT_CASEWORK => {
+            if h_m >= 1.85 {
+                "wardrobe".into()
+            } else {
+                "kitchen_counter".into()
+            }
+        }
+        CAT_FURNITURE => {
+            if joined.contains("bed")
+                || joined.contains("side table")
+                || joined_he.contains("מיטה")
+                || (h_m <= 1.35 && ((w >= 1.35 && d >= 1.80) || (d >= 1.35 && w >= 1.80)))
+            {
+                "bed".into()
+            } else if joined.contains("sofa")
+                || joined.contains("couch")
+                || joined_he.contains("ספה")
+            {
+                "sofa".into()
+            } else if joined.contains("table")
+                || joined.contains("dining")
+                || joined_he.contains("שולחן")
+            {
+                "table".into()
+            } else if joined.contains("wardrobe")
+                || joined.contains("closet")
+                || joined_he.contains("ארון")
+            {
+                "wardrobe".into()
+            } else {
+                "furniture".into()
+            }
+        }
+        _ => "furniture".into(),
+    }
+}
+
+#[allow(dead_code)]
+fn is_generic_room_tag(s: &str, eid: u64) -> bool {
+    let t = s.trim();
+    t == format!("Room {eid}")
+        || t == "Room"
+        || (t.chars().count() <= 8 && t.chars().any(|c| c.is_ascii_digit()) && !t.contains("ממ"))
 }
 
 /// Walk self-framed `[eid][hash][rlen][body][rlen]` blocks.
@@ -1850,6 +2247,27 @@ fn extract_clean_labels(body: &[u8]) -> Vec<String> {
                 && !low.contains("sunandsky")
                 && !low.contains("assetlibrary")
                 && !low.contains("implementation")
+                && !low.contains("parameter.group:")
+                && !low.contains("group:analyticalproperties")
+                && !low.contains("spec.aec:")
+                && !low.contains("local.family:")
+                && !low.contains(".x:")
+                && !low.contains(":\\")
+                && !low.starts_with("\\\\")
+                && !is_datum_head_label(s)
+                && !matches!(
+                    low.as_str(),
+                    "<none>"
+                        | "{3d}"
+                        | "view 1"
+                        | "opening angle"
+                        | "ground floor"
+                        | "working drawings"
+                        | "front"
+                        | "back"
+                        | "left"
+                        | "right"
+                )
         })
         .collect()
 }

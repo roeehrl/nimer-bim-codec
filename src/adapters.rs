@@ -382,6 +382,12 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
     let mut opaque_partition_count = 0usize;
     let mut seen_idx_by_eid: BTreeMap<u64, usize> = BTreeMap::new();
     let mut replaced_ids: BTreeMap<String, String> = BTreeMap::new();
+    let valid_eids: std::collections::BTreeSet<u64> = _elem_entries
+        .iter()
+        .map(|e| e.element_id)
+        .filter(|&id| id > 10)
+        .collect();
+    let mut global_graph = crate::real_rvt::GlobalLabelGraph::default();
     let mut part_paths: Vec<&str> = cfbf
         .stream_paths()
         .into_iter()
@@ -391,6 +397,22 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         let n = p.rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
         (n.is_none(), n.unwrap_or(0), *p)
     });
+    for &path in &part_paths {
+        if let Some(bytes) = cfbf.get_stream(path) {
+            if decode_partition_payload(bytes).is_none() {
+                crate::real_rvt::prescan_real_partition_labels(
+                    bytes,
+                    basic_file_info.is_64bit_element_ids,
+                    if valid_eids.is_empty() {
+                        None
+                    } else {
+                        Some(&valid_eids)
+                    },
+                    &mut global_graph,
+                );
+            }
+        }
+    }
     for path in part_paths {
         let Some(bytes) = cfbf.get_stream(path) else {
             continue;
@@ -404,11 +426,17 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             }
             family_symbols.extend(payload.family_symbols);
             elements.extend(payload.elements);
-        } else if let Some(real_part) = crate::real_rvt::decode_real_partition(
+        } else if let Some(real_part) = crate::real_rvt::decode_real_partition_with_graph(
             bytes,
             path,
             basic_file_info.format_year,
             basic_file_info.is_64bit_element_ids,
+            if valid_eids.is_empty() {
+                None
+            } else {
+                Some(&valid_eids)
+            },
+            Some(&global_graph),
         ) {
             family_symbols.extend(real_part.family_symbols);
             for mut el in real_part.elements {
@@ -826,6 +854,71 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             elevation_m: Val::bim_import(*z, "level_element"),
             height_m,
             order: idx,
+        });
+    }
+
+    // Deduplicate coincident nested shared sub-components (e.g. shade boxes sitting at the exact
+    // same XY center as their parent window on the same storey).
+    let mut kept_openings: Vec<usize> = Vec::new();
+    let mut drop_indices: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    let opening_rank = |el: &BimElement| -> (u8, u8, u8, i64) {
+        let low = el.name.to_ascii_lowercase();
+        let non_sub = u8::from(
+            !low.contains("shade box") && !el.name.contains("ארגז תריס") && low != "<none>",
+        );
+        let non_gen = u8::from(!is_generic_element_name(&el.name, el.element_id, &el.kind));
+        let blast_or_heb = u8::from(
+            el.parameters.get("is_blast").and_then(|v| v.as_bool()) == Some(true)
+                || el
+                    .name
+                    .chars()
+                    .any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c)),
+        );
+        let area_mm = ((el.width_m.unwrap_or(0.0) * el.height_m.unwrap_or(0.0)) * 1000.0) as i64;
+        (non_sub, blast_or_heb, non_gen, area_mm)
+    };
+    for idx in 0..elements.len() {
+        if !matches!(
+            elements[idx].kind,
+            BimElementKind::Door | BimElementKind::Window
+        ) {
+            continue;
+        }
+        let Some(pos) = elements[idx].line_xy.first().copied() else {
+            continue;
+        };
+        let mut matched: Option<usize> = None;
+        for &prev_idx in &kept_openings {
+            if elements[prev_idx].kind == elements[idx].kind
+                && elements[prev_idx].storey_id == elements[idx].storey_id
+            {
+                if let Some(ppos) = elements[prev_idx].line_xy.first().copied() {
+                    if (ppos[0] - pos[0]).hypot(ppos[1] - pos[1]) <= 0.18 {
+                        matched = Some(prev_idx);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(prev_idx) = matched {
+            if opening_rank(&elements[idx]) > opening_rank(&elements[prev_idx]) {
+                drop_indices.insert(prev_idx);
+                if let Some(slot) = kept_openings.iter_mut().find(|x| **x == prev_idx) {
+                    *slot = idx;
+                }
+            } else {
+                drop_indices.insert(idx);
+            }
+        } else {
+            kept_openings.push(idx);
+        }
+    }
+    if !drop_indices.is_empty() {
+        let mut i = 0usize;
+        elements.retain(|_| {
+            let keep = !drop_indices.contains(&i);
+            i += 1;
+            keep
         });
     }
 
