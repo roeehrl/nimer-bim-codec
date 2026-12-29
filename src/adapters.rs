@@ -922,6 +922,9 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         });
     }
 
+    // Deduplicate and clip overlapping axis-aligned room bounding boxes per storey.
+    clip_overlapping_room_boxes(&mut elements);
+
     // Pre-compute wall opening void boxes so 3D wall GRreps include cutouts.
     let mut voids_by_host: BTreeMap<String, Vec<[f64; 6]>> = BTreeMap::new();
     for el in &elements {
@@ -1230,4 +1233,232 @@ pub fn polygon_area_abs(pts: &[[f64; 2]]) -> f64 {
         sum += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1];
     }
     (sum * 0.5).abs()
+}
+
+fn rect_bounds_if_aabb(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
+    if pts.len() != 4 {
+        return None;
+    }
+    let mut xs = [pts[0][0], pts[1][0], pts[2][0], pts[3][0]];
+    let mut ys = [pts[0][1], pts[1][1], pts[2][1], pts[3][1]];
+    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    ys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let (x0, x1) = (xs[0], xs[3]);
+    let (y0, y1) = (ys[0], ys[3]);
+    if x1 <= x0 + 1e-4 || y1 <= y0 + 1e-4 {
+        return None;
+    }
+    let rect_area = (x1 - x0) * (y1 - y0);
+    let poly_area = polygon_area_abs(pts);
+    if (poly_area - rect_area).abs() <= rect_area * 0.02 + 1e-3 {
+        Some([x0, y0, x1, y1])
+    } else {
+        None
+    }
+}
+
+/// Deduplicate nearly identical room boxes and clip smaller overlapping rooms/shafts out of
+/// larger rectangular rooms on the same storey (end-strip trim or 6-vertex L-polygon cut).
+pub fn clip_overlapping_room_boxes(elements: &mut Vec<BimElement>) {
+    let mut by_storey: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, el) in elements.iter().enumerate() {
+        if matches!(el.kind, BimElementKind::Room) && rect_bounds_if_aabb(&el.polygon_xy).is_some()
+        {
+            by_storey
+                .entry(el.storey_id.clone().unwrap_or_default())
+                .or_default()
+                .push(idx);
+        }
+    }
+
+    let mut drop_set: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for indices in by_storey.values() {
+        let mut sorted: Vec<(usize, f64)> = indices
+            .iter()
+            .filter_map(|&idx| {
+                let bb = rect_bounds_if_aabb(&elements[idx].polygon_xy)?;
+                Some((idx, (bb[2] - bb[0]) * (bb[3] - bb[1])))
+            })
+            .collect();
+        sorted.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        // Pass 1: deduplicate nearly identical room boxes (IoU > 0.85) before clipping so
+        // earlier cuts cannot lower IoU below the dedup threshold.
+        for pos_s in 0..sorted.len() {
+            let (s_idx, s_area) = sorted[pos_s];
+            if drop_set.contains(&s_idx) {
+                continue;
+            }
+            let Some(sbb) = rect_bounds_if_aabb(&elements[s_idx].polygon_xy) else {
+                continue;
+            };
+            for &(l_idx, l_area) in sorted.iter().skip(pos_s + 1) {
+                if drop_set.contains(&l_idx) || l_area <= 1e-4 {
+                    continue;
+                }
+                let Some(lbb) = rect_bounds_if_aabb(&elements[l_idx].polygon_xy) else {
+                    continue;
+                };
+                let ix0 = sbb[0].max(lbb[0]);
+                let iy0 = sbb[1].max(lbb[1]);
+                let ix1 = sbb[2].min(lbb[2]);
+                let iy1 = sbb[3].min(lbb[3]);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    continue;
+                }
+                let inter = (ix1 - ix0) * (iy1 - iy0);
+                let union = (s_area + l_area - inter).max(1e-6);
+                if inter / union > 0.85 {
+                    let s_gen = is_generic_element_name(
+                        &elements[s_idx].name,
+                        elements[s_idx].element_id,
+                        &BimElementKind::Room,
+                    );
+                    let l_gen = is_generic_element_name(
+                        &elements[l_idx].name,
+                        elements[l_idx].element_id,
+                        &BimElementKind::Room,
+                    );
+                    let s_heb = elements[s_idx]
+                        .name
+                        .chars()
+                        .any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c));
+                    let l_heb = elements[l_idx]
+                        .name
+                        .chars()
+                        .any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c));
+                    let keep_s = (s_heb && !l_heb) || (s_heb == l_heb && !s_gen && l_gen);
+                    if keep_s {
+                        drop_set.insert(l_idx);
+                    } else {
+                        drop_set.insert(s_idx);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Pass 2: clip smaller overlapping rooms/shafts out of larger rectangular rooms.
+        for pos_s in 0..sorted.len() {
+            let (s_idx, s_area) = sorted[pos_s];
+            if drop_set.contains(&s_idx) {
+                continue;
+            }
+            let Some(sbb) = rect_bounds_if_aabb(&elements[s_idx].polygon_xy) else {
+                continue;
+            };
+            for &(l_idx, l_area) in sorted.iter().skip(pos_s + 1) {
+                if drop_set.contains(&l_idx) || l_area <= 1e-4 {
+                    continue;
+                }
+                let Some(lbb) = rect_bounds_if_aabb(&elements[l_idx].polygon_xy) else {
+                    continue;
+                };
+                let ix0 = sbb[0].max(lbb[0]);
+                let iy0 = sbb[1].max(lbb[1]);
+                let ix1 = sbb[2].min(lbb[2]);
+                let iy1 = sbb[3].min(lbb[3]);
+                if ix1 <= ix0 || iy1 <= iy0 {
+                    continue;
+                }
+                let inter = (ix1 - ix0) * (iy1 - iy0);
+                if inter <= 0.15 {
+                    continue;
+                }
+                if s_area >= 0.70 * l_area {
+                    continue;
+                }
+                let lw = lbb[2] - lbb[0];
+                let lh = lbb[3] - lbb[1];
+                let iw = ix1 - ix0;
+                let ih = iy1 - iy0;
+                let touch_w = (ix0 - lbb[0]).abs() <= 0.25;
+                let touch_e = (lbb[2] - ix1).abs() <= 0.25;
+                let touch_s = (iy0 - lbb[1]).abs() <= 0.25;
+                let touch_n = (lbb[3] - iy1).abs() <= 0.25;
+
+                let mut clipped_poly: Option<Vec<[f64; 2]>> = None;
+                if iw >= 0.85 * lw && (touch_s || touch_n) {
+                    let (ny0, ny1) = if touch_s {
+                        (iy1, lbb[3])
+                    } else {
+                        (lbb[1], iy0)
+                    };
+                    if ny1 > ny0 + 0.10 {
+                        clipped_poly = Some(vec![
+                            [lbb[0], ny0],
+                            [lbb[2], ny0],
+                            [lbb[2], ny1],
+                            [lbb[0], ny1],
+                        ]);
+                    }
+                } else if ih >= 0.85 * lh && (touch_w || touch_e) {
+                    let (nx0, nx1) = if touch_w {
+                        (ix1, lbb[2])
+                    } else {
+                        (lbb[0], ix0)
+                    };
+                    if nx1 > nx0 + 0.10 {
+                        clipped_poly = Some(vec![
+                            [nx0, lbb[1]],
+                            [nx1, lbb[1]],
+                            [nx1, lbb[3]],
+                            [nx0, lbb[3]],
+                        ]);
+                    }
+                } else if touch_w && touch_s && ix1 < lbb[2] - 0.10 && iy1 < lbb[3] - 0.10 {
+                    clipped_poly = Some(vec![
+                        [ix1, lbb[1]],
+                        [lbb[2], lbb[1]],
+                        [lbb[2], lbb[3]],
+                        [lbb[0], lbb[3]],
+                        [lbb[0], iy1],
+                        [ix1, iy1],
+                    ]);
+                } else if touch_e && touch_s && ix0 > lbb[0] + 0.10 && iy1 < lbb[3] - 0.10 {
+                    clipped_poly = Some(vec![
+                        [lbb[0], lbb[1]],
+                        [ix0, lbb[1]],
+                        [ix0, iy1],
+                        [lbb[2], iy1],
+                        [lbb[2], lbb[3]],
+                        [lbb[0], lbb[3]],
+                    ]);
+                } else if touch_e && touch_n && ix0 > lbb[0] + 0.10 && iy0 > lbb[1] + 0.10 {
+                    clipped_poly = Some(vec![
+                        [lbb[0], lbb[1]],
+                        [lbb[2], lbb[1]],
+                        [lbb[2], iy0],
+                        [ix0, iy0],
+                        [ix0, lbb[3]],
+                        [lbb[0], lbb[3]],
+                    ]);
+                } else if touch_w && touch_n && ix1 < lbb[2] - 0.10 && iy0 > lbb[1] + 0.10 {
+                    clipped_poly = Some(vec![
+                        [lbb[0], lbb[1]],
+                        [lbb[2], lbb[1]],
+                        [lbb[2], lbb[3]],
+                        [ix1, lbb[3]],
+                        [ix1, iy0],
+                        [lbb[0], iy0],
+                    ]);
+                }
+
+                if let Some(poly) = clipped_poly {
+                    if polygon_area_abs(&poly) > 0.20 {
+                        elements[l_idx].polygon_xy = poly;
+                    }
+                }
+            }
+        }
+    }
+
+    if !drop_set.is_empty() {
+        let mut i = 0usize;
+        elements.retain(|_| {
+            let keep = !drop_set.contains(&i);
+            i += 1;
+            keep
+        });
+    }
 }

@@ -260,3 +260,344 @@ fn real_layout_2018_and_2024_inspect_read_diff_and_patch() {
         Some("CeilingAndFloor")
     );
 }
+
+#[test]
+fn transmission_data_filters_non_model_files() {
+    let xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<TransmissionData isTransmitted=\"false\">\n",
+        "  <ExternalFileReference><ElementId>1</ElementId><LastSavedPath>Keynotes_2024.txt</LastSavedPath><PathType>Relative</PathType><LoadState>Loaded</LoadState></ExternalFileReference>\n",
+        "  <ExternalFileReference><ElementId>2</ElementId><LastSavedPath>Classifications.txt</LastSavedPath><PathType>Relative</PathType><LoadState>Loaded</LoadState></ExternalFileReference>\n",
+        "  <ExternalFileReference><ElementId>3</ElementId><LastSavedPath>SiblingBlock.rvt</LastSavedPath><PathType>Relative</PathType><LoadState>NotLoaded</LoadState></ExternalFileReference>\n",
+        "  <ExternalFileReference><ElementId>4</ElementId><LastSavedPath>Structure.dwg</LastSavedPath><PathType>Relative</PathType><LoadState>NotLoaded</LoadState></ExternalFileReference>\n",
+        "  <ExternalFileReference><ElementId>5</ElementId><LastSavedPath>MEP.ifc</LastSavedPath><PathType>Relative</PathType><LoadState>NotLoaded</LoadState></ExternalFileReference>\n",
+        "  <ExternalFileReference><ElementId>6</ElementId><ExternalFileReferenceType>ModelLink</ExternalFileReferenceType><LastSavedPath>HostNoExt</LastSavedPath><PathType>Relative</PathType><LoadState>NotLoaded</LoadState></ExternalFileReference>\n",
+        "  <ExternalFileReference><ElementId>7</ElementId><ExternalFileReferenceType>KeynoteTable</ExternalFileReferenceType><LastSavedPath>KeynotesNoExt</LastSavedPath><PathType>Relative</PathType><LoadState>Loaded</LoadState></ExternalFileReference>\n",
+        "</TransmissionData>\n"
+    );
+    let raw: Vec<u8> = xml.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
+    let links = nimer_bim_codec::metadata::parse_transmission_data(&raw);
+    let names: Vec<&str> = links.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["SiblingBlock.rvt", "Structure.dwg", "MEP.ifc", "HostNoExt"]
+    );
+}
+
+#[test]
+fn clip_overlapping_rooms_trims_corner_and_dedups() {
+    use nimer_bim_codec::adapters::{clip_overlapping_room_boxes, polygon_area_abs};
+    use nimer_bim_codec::db::{BimElement, BimElementKind};
+    use std::collections::BTreeMap;
+
+    let make_room =
+        |id: &str, eid: u64, name: &str, x0: f64, y0: f64, x1: f64, y1: f64| BimElement {
+            id: id.into(),
+            element_id: eid,
+            unique_id: id.into(),
+            kind: BimElementKind::Room,
+            category: "OST_Rooms".into(),
+            name: name.into(),
+            storey_id: Some("L1".into()),
+            family_symbol_id: None,
+            family_name: None,
+            type_name: None,
+            host_id: None,
+            structural_role: None,
+            is_external: false,
+            locked: false,
+            is_opaque: false,
+            original_blob_hex: None,
+            elevation_m: None,
+            height_m: Some(2.8),
+            thickness_m: None,
+            width_m: None,
+            depth_m: None,
+            sill_m: None,
+            rotation_rad: None,
+            fixture_kind: None,
+            line_xy: Vec::new(),
+            polygon_xy: vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]],
+            holes_xy: Vec::new(),
+            layers: Vec::new(),
+            riser_count: None,
+            tread_depth_m: None,
+            parameters: BTreeMap::new(),
+            grep: None,
+        };
+
+    let mut els = vec![
+        make_room("r-big", 1, "מגורים", 0.0, 0.0, 5.0, 4.0),
+        make_room("r-dup", 2, "Room 2", 0.0, 0.0, 5.0, 4.0),
+        make_room("r-corner", 3, "פיר", 0.0, 0.0, 1.0, 1.0),
+        make_room("r-strip", 4, "מטבח", 4.0, 0.0, 6.0, 4.0),
+    ];
+    clip_overlapping_room_boxes(&mut els);
+    assert!(!els.iter().any(|e| e.id == "r-dup"));
+    let big = els.iter().find(|e| e.id == "r-big").unwrap();
+    // 5x4 = 20, minus corner 1x1 = 19, minus overlapping right strip 1x4 = 15 (or clipped sequentially).
+    assert!(polygon_area_abs(&big.polygon_xy) < 20.0);
+    assert!(big.polygon_xy.len() == 6 || big.polygon_xy.len() == 4);
+
+    // Pure corner bite yields an exact 6-vertex L polygon with area 20 - 1 = 19 m^2.
+    let mut corner_only = vec![
+        make_room("r-big", 1, "מגורים", 0.0, 0.0, 5.0, 4.0),
+        make_room("r-corner", 2, "פיר", 0.0, 0.0, 1.0, 1.0),
+    ];
+    clip_overlapping_room_boxes(&mut corner_only);
+    let lpoly = &corner_only
+        .iter()
+        .find(|e| e.id == "r-big")
+        .unwrap()
+        .polygon_xy;
+    assert_eq!(lpoly.len(), 6);
+    assert!((polygon_area_abs(lpoly) - 19.0).abs() < 1e-6);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_s1_header_64(
+    eid: u64,
+    cat: i32,
+    owner_view: i64,
+    refs: &[u64],
+    bbox_m: Option<[f64; 6]>,
+) -> Vec<u8> {
+    let mut body = vec![0u8; 160];
+    body[0..4].copy_from_slice(&[0x55, 0x11, 0x00, 0x00]); // hdr magic
+    body[6..10].copy_from_slice(&cat.to_le_bytes());
+    body[14..22].copy_from_slice(&owner_view.to_le_bytes());
+    for (i, &r) in refs.iter().enumerate() {
+        let off = 28 + i * 8;
+        body[off..off + 8].copy_from_slice(&r.to_le_bytes());
+    }
+    if let Some(bb) = bbox_m {
+        let ft = |m: f64| m / 0.3048;
+        for (i, v) in bb.iter().enumerate() {
+            body[76 + i * 8..76 + i * 8 + 8].copy_from_slice(&ft(*v).to_le_bytes());
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&eid.to_le_bytes());
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out
+}
+
+fn build_s2_block_64(eid: u64, body: &[u8]) -> Vec<u8> {
+    framed_body(eid, true, body)
+}
+
+fn s2_instance_body(
+    s1_bb_m: [f64; 6],
+    local_z_override: Option<(f64, f64)>,
+    label: &str,
+) -> Vec<u8> {
+    let ft = |m: f64| m / 0.3048;
+    let mut body = vec![0u8; 320];
+    let z0 = local_z_override.map(|p| p.0).unwrap_or(s1_bb_m[2]);
+    let z1 = local_z_override.map(|p| p.1).unwrap_or(s1_bb_m[5]);
+    let vals = [s1_bb_m[0], s1_bb_m[1], z0, s1_bb_m[3], s1_bb_m[4], z1];
+    for (i, v) in vals.iter().enumerate() {
+        body[80 + i * 8..80 + i * 8 + 8].copy_from_slice(&ft(*v).to_le_bytes());
+    }
+    let cx = (s1_bb_m[0] + s1_bb_m[3]) * 0.5;
+    let cy = (s1_bb_m[1] + s1_bb_m[4]) * 0.5;
+    body[260..268].copy_from_slice(&ft(cx).to_le_bytes());
+    body[268..276].copy_from_slice(&ft(cy).to_le_bytes());
+    body.extend_from_slice(&utf16le_prefixed(label));
+    body
+}
+
+#[test]
+fn s1_decoder_handles_labels_foundation_curtain_sleeve_blast_sill_and_railing() {
+    use nimer_bim_codec::real_rvt::{
+        decode_real_partition_with_graph, prescan_real_partition_labels, GlobalLabelGraph,
+        CAT_CURTAIN_PANELS, CAT_DOORS, CAT_FURNITURE, CAT_LEVELS, CAT_RAILINGS, CAT_WALLS,
+        CAT_WINDOWS,
+    };
+    use std::collections::BTreeSet;
+
+    let mut raw_s1 = Vec::new();
+    let mut raw_s2 = Vec::new();
+    let mut valid_eids = BTreeSet::new();
+
+    // Levels: Foundation (-0.80 m) and Level 1 (0.00 m), Level 2 (3.30 m)
+    for (eid, name, elev_m) in [
+        (100u64, "Foundation", -0.80f64),
+        (101u64, "Level 1", 0.00f64),
+        (102u64, "Level 2", 3.30f64),
+    ] {
+        valid_eids.insert(eid);
+        raw_s1.extend_from_slice(&build_s1_header_64(eid, CAT_LEVELS, -1, &[], None));
+        let mut lb = vec![0u8; 460];
+        let z_off = lb.len() - 56;
+        lb[z_off..z_off + 8].copy_from_slice(&(elev_m / 0.3048).to_le_bytes());
+        let n_off = lb.len() - 24;
+        lb[n_off..n_off + 8].copy_from_slice(&1.0f64.to_le_bytes());
+        let lbl = utf16le_prefixed(name);
+        lb[16..16 + lbl.len()].copy_from_slice(&lbl);
+        raw_s2.extend_from_slice(&build_s2_block_64(eid, &lb));
+    }
+
+    // Type definition (no bbox) + wall referencing level 102 and type 200
+    valid_eids.insert(200);
+    raw_s1.extend_from_slice(&build_s1_header_64(200, CAT_WALLS, -1, &[], None));
+    let mut wt = Vec::new();
+    wt.extend_from_slice(&utf16le_prefixed("B2010")); // uniformat stripped
+    wt.extend_from_slice(&utf16le_prefixed("Project")); // junk stripped
+    wt.extend_from_slice(&utf16le_prefixed("קיר חוץ 25"));
+    raw_s2.extend_from_slice(&build_s2_block_64(200, &wt));
+
+    // North balcony wall on Level 2 (y=2.0, x=0..4, z=3.3..6.1)
+    valid_eids.insert(201);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        201,
+        CAT_WALLS,
+        -1,
+        &[102, 200],
+        Some([0.0, 2.0, 3.3, 4.0, 2.25, 6.1]),
+    ));
+
+    // Opaque curtain panel (must be skipped)
+    valid_eids.insert(300);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        300,
+        CAT_CURTAIN_PANELS,
+        -1,
+        &[102],
+        Some([0.5, 2.0, 3.3, 1.5, 2.1, 6.1]),
+    ));
+    raw_s2.extend_from_slice(&build_s2_block_64(
+        300,
+        &utf16le_prefixed("Anodized aluminum cladding"),
+    ));
+
+    // Glazed curtain panel (must be kept with is_curtain_panel=true)
+    valid_eids.insert(301);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        301,
+        CAT_CURTAIN_PANELS,
+        -1,
+        &[102],
+        Some([2.0, 2.0, 3.3, 3.2, 2.1, 6.1]),
+    ));
+    raw_s2.extend_from_slice(&build_s2_block_64(
+        301,
+        &s2_instance_body([2.0, 2.0, 3.3, 3.2, 2.1, 6.1], None, "Clear glazing"),
+    ));
+
+    // MEP pipe sleeve authored as CAT_WINDOWS (raw_h=0.25, max_xy=0.25 -> skipped)
+    valid_eids.insert(302);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        302,
+        CAT_WINDOWS,
+        -1,
+        &[102],
+        Some([0.2, 2.0, 4.5, 0.45, 2.2, 4.75]),
+    ));
+
+    // Upper-storey window whose S2 bbox carries local Z (0.0..1.0) while S1 bbox is world Z (4.4..5.4)
+    valid_eids.insert(303);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        303,
+        CAT_WINDOWS,
+        -1,
+        &[102],
+        Some([1.0, 2.0, 4.4, 2.0, 2.25, 5.4]),
+    ));
+    raw_s2.extend_from_slice(&build_s2_block_64(
+        303,
+        &s2_instance_body(
+            [1.0, 2.0, 4.4, 2.0, 2.25, 5.4],
+            Some((0.0, 1.0)),
+            "חלון 100/100",
+        ),
+    ));
+
+    // Mamad blast door with 1.06 m outer frame -> 0.80 m clear passage
+    valid_eids.insert(304);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        304,
+        CAT_DOORS,
+        -1,
+        &[102],
+        Some([3.0, 2.0, 3.3, 4.06, 2.25, 5.38]),
+    ));
+    raw_s2.extend_from_slice(&build_s2_block_64(
+        304,
+        &s2_instance_body([3.0, 2.0, 3.3, 4.06, 2.25, 5.38], None, "DR_MMD - Nagarut"),
+    ));
+
+    // Sunken living-room chair overlapping Foundation/Level 1 (-0.35..0.55) -> assigned Level 1
+    valid_eids.insert(305);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        305,
+        CAT_FURNITURE,
+        -1,
+        &[],
+        Some([1.0, 1.0, -0.45, 1.8, 1.8, 0.55]),
+    ));
+
+    // U-shaped balcony railing touching wall 201 on its south edge (y=2.0, x=0..4, y=2..4)
+    valid_eids.insert(306);
+    raw_s1.extend_from_slice(&build_s1_header_64(
+        306,
+        CAT_RAILINGS,
+        -1,
+        &[102],
+        Some([0.0, 2.0, 3.3, 4.0, 4.0, 4.35]),
+    ));
+
+    let mut payload = raw_s1;
+    // Separator bytes so S2 range begins cleanly
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&raw_s2);
+    let stream = gzip_member_with_custom_trailer(&payload, &[0x11, 0x22, 0x33, 0x44]);
+
+    let mut graph = GlobalLabelGraph::default();
+    prescan_real_partition_labels(&stream, true, Some(&valid_eids), &mut graph);
+    assert!(graph.datum_eids.contains(&101));
+    assert!(graph.datum_eids.contains(&102));
+
+    let dec = decode_real_partition_with_graph(
+        &stream,
+        "Partitions/0",
+        2026,
+        true,
+        Some(&valid_eids),
+        Some(&graph),
+    )
+    .expect("decode s1");
+
+    let wall = dec.elements.iter().find(|e| e.element_id == 201).unwrap();
+    assert_eq!(wall.name, "קיר חוץ 25");
+    assert_eq!(wall.storey_id.as_deref(), Some("bim-0-102"));
+
+    assert!(!dec.elements.iter().any(|e| e.element_id == 300));
+    let glazed = dec.elements.iter().find(|e| e.element_id == 301).unwrap();
+    assert_eq!(
+        glazed
+            .parameters
+            .get("is_curtain_panel")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(!dec.elements.iter().any(|e| e.element_id == 302));
+
+    let win = dec.elements.iter().find(|e| e.element_id == 303).unwrap();
+    assert!((win.sill_m.unwrap_or(0.0) - 1.1).abs() < 0.05);
+
+    let door = dec.elements.iter().find(|e| e.element_id == 304).unwrap();
+    assert!((door.width_m.unwrap_or(0.0) - 0.80).abs() < 0.02);
+    assert_eq!(
+        door.parameters.get("is_blast").and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    assert!(door.parameters.contains_key("frame_outer_width_m"));
+
+    let chair = dec.elements.iter().find(|e| e.element_id == 305).unwrap();
+    assert_eq!(chair.storey_id.as_deref(), Some("bim-0-101"));
+
+    let rail = dec.elements.iter().find(|e| e.element_id == 306).unwrap();
+    assert_eq!(rail.line_xy.len(), 4);
+}

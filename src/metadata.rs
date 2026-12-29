@@ -354,8 +354,25 @@ pub fn parse_transmission_data(raw: &[u8]) -> Vec<LinkedModelRef> {
         let load_state = xml_tag_or_attr(block, "LoadState")
             .or_else(|| xml_tag_or_attr(block, "DesiredLoadState"))
             .unwrap_or_else(|| "Unknown".into());
-        let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
-        if !path.is_empty() {
+        let ref_type = xml_tag_or_attr(block, "ExternalFileReferenceType")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let ext = path
+            .rsplit('.')
+            .next()
+            .filter(|_| path.contains('.'))
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_model_ext = matches!(
+            ext.as_str(),
+            "rvt" | "rfa" | "rte" | "dwg" | "dxf" | "ifc" | "dgn" | "skp" | "nwc" | "nwd"
+        );
+        let is_model_type = ext.is_empty()
+            && (ref_type.contains("link") || ref_type.contains("cad") || ref_type.contains("ifc"))
+            && !ref_type.contains("keynote")
+            && !ref_type.contains("assembly")
+            && !ref_type.contains("classification");
+        if !path.is_empty() && (is_model_ext || is_model_type) {
             links.push(LinkedModelRef {
                 id,
                 path,
