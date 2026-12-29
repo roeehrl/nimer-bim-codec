@@ -363,26 +363,27 @@ fn build_from_s1_headers(
         }
     }
 
-    // Compute survey offset only if the building sits far (> 500 m) from origin.
+    // Compute median building center so a single bogus/outlier header cannot launch the
+    // entire partition kilometres away; only apply a survey offset when the median > 500 m.
     let mut survey_offset_m = [0.0f64; 3];
+    let mut median_xy: Option<(f64, f64)> = None;
     if !physical_headers.is_empty() {
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
+        let mut cxs = Vec::with_capacity(physical_headers.len());
+        let mut cys = Vec::with_capacity(physical_headers.len());
         for h in &physical_headers {
             if let Some(bb) = h.bbox_m {
-                min_x = min_x.min(bb[0]);
-                min_y = min_y.min(bb[1]);
-                max_x = max_x.max(bb[3]);
-                max_y = max_y.max(bb[4]);
+                cxs.push((bb[0] + bb[3]) * 0.5);
+                cys.push((bb[1] + bb[4]) * 0.5);
             }
         }
-        if min_x.is_finite() {
-            let cx = (min_x + max_x) * 0.5;
-            let cy = (min_y + max_y) * 0.5;
-            if cx.hypot(cy) > 500.0 {
-                survey_offset_m = [cx, cy, 0.0];
+        if !cxs.is_empty() {
+            cxs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            cys.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let med_x = cxs[cxs.len() / 2];
+            let med_y = cys[cys.len() / 2];
+            median_xy = Some((med_x, med_y));
+            if med_x.hypot(med_y) > 500.0 {
+                survey_offset_m = [med_x, med_y, 0.0];
             }
         }
     }
@@ -522,10 +523,21 @@ fn build_from_s1_headers(
     let ox = survey_offset_m[0];
     let oy = survey_offset_m[1];
 
+    let filter_outliers = physical_headers.len() >= 10;
+    let is_large_doc = headers.len() > 200;
     for h in physical_headers {
         let Some(mut bb) = h.bbox_m else {
             continue;
         };
+        if filter_outliers {
+            if let Some((med_x, med_y)) = median_xy {
+                let cx_raw = (bb[0] + bb[3]) * 0.5;
+                let cy_raw = (bb[1] + bb[4]) * 0.5;
+                if (cx_raw - med_x).hypot(cy_raw - med_y) > 500.0 {
+                    continue;
+                }
+            }
+        }
         bb[0] -= ox;
         bb[3] -= ox;
         bb[1] -= oy;
@@ -534,6 +546,19 @@ fn build_from_s1_headers(
         let Some(kind) = category_to_kind(h.cat) else {
             continue;
         };
+        // Skip unplaced family-definition prototype records sitting at the world origin (0, 0, 0).
+        if is_large_doc
+            && matches!(
+                kind,
+                BimElementKind::Door | BimElementKind::Window | BimElementKind::Fixture
+            )
+        {
+            let cx_o = (x0 + x1) * 0.5;
+            let cy_o = (y0 + y1) * 0.5;
+            if cx_o.abs() < 0.5 && cy_o.abs() < 0.5 && z0.abs() < 0.5 {
+                continue;
+            }
+        }
         let id = format!("bim-{partition_id}-{eid}", eid = h.eid);
         let lbls = resolve_labels(h, &labels_by_eid);
         let (primary_name, room_number) = if matches!(kind, BimElementKind::Room) {
@@ -697,7 +722,12 @@ fn build_from_s1_headers(
             BimElementKind::Room => {
                 let poly = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
                 el.polygon_xy = poly;
-                el.height_m = Some(dz.clamp(2.0, 10.0));
+                // Ignore the 8 ft (2.4384 m) default unbounded room height placeholder.
+                el.height_m = if (dz - 2.4384).abs() < 0.02 {
+                    None
+                } else {
+                    Some(dz.clamp(2.0, 10.0))
+                };
                 if is_mamad {
                     el.parameters
                         .insert("is_mamad".into(), serde_json::json!(true));
