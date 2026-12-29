@@ -1,0 +1,12 @@
+/target
+/pkg
+Cargo.lock
+*.rvt
+*.rfa
+*.rte
+*.rft
+*.ifc
+*.glb
+*.dwg
+*.dxf
+.DS_Store

@@ -1,0 +1,760 @@
+//! Canonical JSON lowering and high-level container inspection / read APIs.
+
+use crate::cfbf::CfbfDocument;
+use crate::db::{
+    decode_elem_table, decode_history, decode_partition_payload, decode_partition_table,
+    element_bbox_m, BimElement, BimElementKind, FamilySymbolRecord, Val,
+};
+use crate::error::BimResult;
+use crate::grep::{
+    project_storey_plan_2d, regenerate_element_grep, GRepGeometry, PlanProjection2D,
+};
+use crate::metadata::{
+    check_not_encrypted, extract_preview_info, is_verified_write_version, parse_basic_file_info,
+    parse_part_atom, parse_transmission_data, BasicFileInfo, LinkedModelRef, PartAtomInfo,
+    PreviewInfo,
+};
+use crate::schema::{parse_formats_latest, SchemaRegistry};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReportEntry {
+    pub code: String,
+    pub severity: String, // "info" | "warning" | "error"
+    pub message_he: String,
+    pub message_en: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileReport {
+    pub format: String,
+    pub format_year: u16,
+    pub file_kind: String,
+    pub is_workshared: bool,
+    pub is_64bit_element_ids: bool,
+    pub verified_write_supported: bool,
+    pub detached_from_central: bool,
+    pub elem_record_width: usize,
+    pub total_elements: usize,
+    pub opaque_elements: usize,
+    pub stream_count: usize,
+    pub linked_models: usize,
+    pub entries: Vec<FileReportEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BimInspection {
+    pub engine: String,
+    pub engine_version: String,
+    pub container_version: String,
+    pub basic_file_info: BasicFileInfo,
+    pub preview: Option<PreviewInfo>,
+    pub linked_models: Vec<LinkedModelRef>,
+    pub part_atom: Option<PartAtomInfo>,
+    pub schema_class_count: usize,
+    pub elem_record_width: usize,
+    pub elem_table_count: usize,
+    pub partition_count: usize,
+    pub stream_paths: Vec<String>,
+    pub file_report: FileReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalStorey {
+    pub id: String,
+    pub name: String,
+    pub elevation_m: Val<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_m: Option<Val<f64>>,
+    pub order: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalWall {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub name: String,
+    pub line_xy: Vec<[f64; 2]>,
+    pub thickness_m: f64,
+    pub height_m: f64,
+    pub structural_role: String,
+    pub is_external: bool,
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<GRepGeometry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalOpening {
+    pub id: String,
+    pub kind: String, // "door" | "window"
+    pub storey_id: Option<String>,
+    pub host_id: Option<String>,
+    pub name: String,
+    pub position_xy: [f64; 2],
+    pub width_m: f64,
+    pub height_m: f64,
+    pub sill_m: f64,
+    pub rotation_rad: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalSlab {
+    pub id: String,
+    pub kind: String, // "floor" | "ceiling" | "roof"
+    pub storey_id: Option<String>,
+    pub name: String,
+    pub polygon_xy: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub holes_xy: Vec<Vec<[f64; 2]>>,
+    pub thickness_m: f64,
+    pub elevation_offset_m: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<GRepGeometry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalStair {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub name: String,
+    pub polygon_xy: Vec<[f64; 2]>,
+    pub width_m: f64,
+    pub height_m: f64,
+    pub riser_count: u32,
+    pub tread_depth_m: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalRailing {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub name: String,
+    pub line_xy: Vec<[f64; 2]>,
+    pub height_m: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalSpace {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub name: String,
+    pub polygon_xy: Vec<[f64; 2]>,
+    pub area_sqm: f64,
+    pub height_m: Option<f64>,
+    #[serde(default)]
+    pub parameters: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalFixture {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub name: String,
+    pub family_name: String,
+    pub type_name: String,
+    pub fixture_kind: String,
+    pub position_xy: [f64; 2],
+    pub width_m: f64,
+    pub depth_m: f64,
+    pub height_m: f64,
+    pub sill_m: f64,
+    pub rotation_rad: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grep: Option<GRepGeometry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OpaqueElementRecord {
+    pub id: String,
+    pub element_id: u64,
+    pub category: String,
+    pub name: String,
+    pub byte_len: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalDocument {
+    pub schema_version: String,
+    pub source_format: String,
+    pub format_year: u16,
+    pub file_kind: String,
+    pub basic_file_info: BasicFileInfo,
+    pub preview: Option<PreviewInfo>,
+    pub linked_models: Vec<LinkedModelRef>,
+    pub part_atom: Option<PartAtomInfo>,
+    pub survey_offset_m: [f64; 3],
+    pub true_north_rad: f64,
+    pub schema_registry: SchemaRegistry,
+    pub storeys: Vec<CanonicalStorey>,
+    pub walls: Vec<CanonicalWall>,
+    pub openings: Vec<CanonicalOpening>,
+    pub slabs: Vec<CanonicalSlab>,
+    pub roofs: Vec<CanonicalSlab>,
+    pub stairs: Vec<CanonicalStair>,
+    pub railings: Vec<CanonicalRailing>,
+    pub spaces: Vec<CanonicalSpace>,
+    pub fixtures: Vec<CanonicalFixture>,
+    pub family_symbols: Vec<FamilySymbolRecord>,
+    pub opaque_elements: Vec<OpaqueElementRecord>,
+    pub plan_projections_2d: Vec<PlanProjection2D>,
+    pub file_report: FileReport,
+    /// Full typed element array retained for lossless export/re-lowering.
+    #[serde(default)]
+    pub elements: Vec<BimElement>,
+}
+
+/// Inspect container metadata without hydrating full 3D meshes.
+pub fn inspect_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<BimInspection> {
+    let cfbf = CfbfDocument::parse(raw)?;
+    check_not_encrypted(&cfbf)?;
+
+    let basic_file_info = cfbf
+        .get_stream_case_insensitive("BasicFileInfo")
+        .map(|(_, b)| parse_basic_file_info(b, file_ext_hint))
+        .unwrap_or_else(|| parse_basic_file_info(&[], file_ext_hint));
+
+    let preview = extract_preview_info(&cfbf);
+    let linked_models = cfbf
+        .get_stream_case_insensitive("TransmissionData")
+        .map(|(_, b)| parse_transmission_data(b))
+        .unwrap_or_default();
+    let part_atom = cfbf
+        .get_stream_case_insensitive("PartAtom")
+        .map(|(_, b)| parse_part_atom(b));
+    let schema = cfbf
+        .get_stream_case_insensitive("Formats/Latest")
+        .map(|(_, b)| parse_formats_latest(b, basic_file_info.format_year))
+        .unwrap_or_default();
+
+    let (elem_record_width, _is_64, elem_entries) = cfbf
+        .get_stream_case_insensitive("Global/ElemTable")
+        .map(|(_, b)| decode_elem_table(b, basic_file_info.format_year))
+        .transpose()?
+        .unwrap_or((
+            if basic_file_info.format_year >= 2024 {
+                40
+            } else {
+                28
+            },
+            basic_file_info.is_64bit_element_ids,
+            Vec::new(),
+        ));
+
+    let part_entries = cfbf
+        .get_stream_case_insensitive("Global/PartitionTable")
+        .map(|(_, b)| decode_partition_table(b))
+        .unwrap_or_default();
+
+    let stream_paths: Vec<String> = cfbf
+        .stream_paths()
+        .into_iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let mut report_entries = Vec::new();
+    let verified_write = is_verified_write_version(basic_file_info.format_year);
+    if !verified_write {
+        report_entries.push(FileReportEntry {
+            code: "write_disabled_unverified_year".into(),
+            severity: "warning".into(),
+            message_he: format!(
+                "גרסת הפורמט {} זמינה לקריאה ולייצוא פתוח בלבד; כתיבה בינארית ישירה מושבתת עד לאימות מלא.",
+                basic_file_info.format_year
+            ),
+            message_en: format!(
+                "Format year {} is readable and exportable to open formats; direct binary write is disabled until verified.",
+                basic_file_info.format_year
+            ),
+            element_id: None,
+        });
+    }
+    if basic_file_info.is_workshared {
+        report_entries.push(FileReportEntry {
+            code: "workshared_model".into(),
+            severity: "info".into(),
+            message_he: "זוהה מודל שיתופי (Workshared); בכתיבה ייווצר עותק עצמאי מנותק מהקובץ המרכזי.".into(),
+            message_en: "Workshared model detected; writing will produce a detached standalone copy.".into(),
+            element_id: None,
+        });
+    }
+    if !linked_models.is_empty() {
+        report_entries.push(FileReportEntry {
+            code: "external_links_present".into(),
+            severity: "info".into(),
+            message_he: format!("נמצאו {} קישורים חיצוניים במודל.", linked_models.len()),
+            message_en: format!(
+                "{} external linked references found in container.",
+                linked_models.len()
+            ),
+            element_id: None,
+        });
+    }
+
+    let file_report = FileReport {
+        format: file_ext_hint.to_ascii_lowercase(),
+        format_year: basic_file_info.format_year,
+        file_kind: basic_file_info.file_kind.clone(),
+        is_workshared: basic_file_info.is_workshared,
+        is_64bit_element_ids: basic_file_info.is_64bit_element_ids,
+        verified_write_supported: verified_write,
+        detached_from_central: false,
+        elem_record_width,
+        total_elements: elem_entries.len(),
+        opaque_elements: part_entries.iter().filter(|p| p.is_opaque).count(),
+        stream_count: stream_paths.len(),
+        linked_models: linked_models.len(),
+        entries: report_entries,
+    };
+
+    Ok(BimInspection {
+        engine: "nimer-bim-codec".into(),
+        engine_version: env!("CARGO_PKG_VERSION").into(),
+        container_version: match cfbf.version {
+            crate::cfbf::CfbfVersion::V3 => "cfbf-v3".into(),
+            crate::cfbf::CfbfVersion::V4 => "cfbf-v4".into(),
+        },
+        basic_file_info,
+        preview,
+        linked_models,
+        part_atom,
+        schema_class_count: schema.classes.len(),
+        elem_record_width,
+        elem_table_count: elem_entries.len(),
+        partition_count: part_entries.len(),
+        stream_paths,
+        file_report,
+    })
+}
+
+/// Fully read a `.rvt` / `.rfa` / `.rte` container into a `CanonicalDocument`.
+pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDocument> {
+    let cfbf = CfbfDocument::parse(raw)?;
+    check_not_encrypted(&cfbf)?;
+
+    let basic_file_info = cfbf
+        .get_stream_case_insensitive("BasicFileInfo")
+        .map(|(_, b)| parse_basic_file_info(b, file_ext_hint))
+        .unwrap_or_else(|| parse_basic_file_info(&[], file_ext_hint));
+    let preview = extract_preview_info(&cfbf);
+    let linked_models = cfbf
+        .get_stream_case_insensitive("TransmissionData")
+        .map(|(_, b)| parse_transmission_data(b))
+        .unwrap_or_default();
+    let part_atom = cfbf
+        .get_stream_case_insensitive("PartAtom")
+        .map(|(_, b)| parse_part_atom(b));
+    let schema_registry = cfbf
+        .get_stream_case_insensitive("Formats/Latest")
+        .map(|(_, b)| parse_formats_latest(b, basic_file_info.format_year))
+        .unwrap_or_default();
+
+    let (elem_record_width, _is_64, _elem_entries) = cfbf
+        .get_stream_case_insensitive("Global/ElemTable")
+        .map(|(_, b)| decode_elem_table(b, basic_file_info.format_year))
+        .transpose()?
+        .unwrap_or((
+            if basic_file_info.format_year >= 2024 {
+                40
+            } else {
+                28
+            },
+            basic_file_info.is_64bit_element_ids,
+            Vec::new(),
+        ));
+
+    let _history = cfbf
+        .get_stream_case_insensitive("Global/History")
+        .map(|(_, b)| decode_history(b))
+        .unwrap_or_default();
+
+    let mut elements = Vec::new();
+    let mut family_symbols = Vec::new();
+    let mut survey_offset_m = [0.0f64; 3];
+    let mut true_north_rad = 0.0f64;
+    let mut report_entries = Vec::new();
+
+    for path in cfbf.stream_paths() {
+        if !path.starts_with("Partitions/") {
+            continue;
+        }
+        let Some(bytes) = cfbf.get_stream(path) else {
+            continue;
+        };
+        if let Some(payload) = decode_partition_payload(bytes) {
+            if payload.survey_offset_m != [0.0, 0.0, 0.0] {
+                survey_offset_m = payload.survey_offset_m;
+            }
+            if payload.true_north_rad != 0.0 {
+                true_north_rad = payload.true_north_rad;
+            }
+            family_symbols.extend(payload.family_symbols);
+            elements.extend(payload.elements);
+        } else {
+            // Preserve unreadable partition transparently as an opaque element entry.
+            let eid = 900_000u64 + (elements.len() as u64);
+            let mut hex_preview = String::new();
+            for b in bytes.iter().take(64) {
+                use std::fmt::Write;
+                let _ = write!(&mut hex_preview, "{b:02x}");
+            }
+            elements.push(BimElement {
+                id: format!("opaque-part-{}", path.replace('/', "_")),
+                element_id: eid,
+                unique_id: format!("opaque-{eid}"),
+                kind: BimElementKind::UnknownOpaque,
+                category: "OpaquePartition".into(),
+                name: format!("Preserved stream {path}"),
+                storey_id: None,
+                family_symbol_id: None,
+                family_name: None,
+                type_name: None,
+                host_id: None,
+                structural_role: None,
+                is_external: false,
+                locked: true,
+                is_opaque: true,
+                original_blob_hex: Some(hex_preview),
+                elevation_m: None,
+                height_m: None,
+                thickness_m: None,
+                width_m: None,
+                depth_m: None,
+                sill_m: None,
+                rotation_rad: None,
+                fixture_kind: None,
+                line_xy: Vec::new(),
+                polygon_xy: Vec::new(),
+                holes_xy: Vec::new(),
+                layers: Vec::new(),
+                riser_count: None,
+                tread_depth_m: None,
+                parameters: BTreeMap::new(),
+                grep: None,
+            });
+            report_entries.push(FileReportEntry {
+                code: "opaque_partition_preserved".into(),
+                severity: "warning".into(),
+                message_he: format!("המקטע '{path}' נשמר כמות שהוא ללא שינוי."),
+                message_en: format!("Partition '{path}' was preserved verbatim as opaque data."),
+                element_id: None,
+            });
+        }
+    }
+
+    // Build level lookup and ensure every non-opaque element has cached GRep geometry.
+    let mut level_list: Vec<(String, String, f64)> = elements
+        .iter()
+        .filter(|e| matches!(e.kind, BimElementKind::Level))
+        .map(|e| (e.id.clone(), e.name.clone(), e.elevation_m.unwrap_or(0.0)))
+        .collect();
+    level_list.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+
+    let level_z: BTreeMap<String, f64> = level_list
+        .iter()
+        .map(|(id, _, z)| (id.clone(), *z))
+        .collect();
+
+    let mut storeys = Vec::with_capacity(level_list.len());
+    for (idx, (id, name, z)) in level_list.iter().enumerate() {
+        let height_m = level_list
+            .get(idx + 1)
+            .map(|(_, _, next_z)| Val::bim_import((next_z - z).max(0.0), "adjacent_level_delta"));
+        storeys.push(CanonicalStorey {
+            id: id.clone(),
+            name: name.clone(),
+            elevation_m: Val::bim_import(*z, "level_element"),
+            height_m,
+            order: idx,
+        });
+    }
+
+    // Pre-compute wall opening void boxes so 3D wall GRreps include cutouts.
+    let mut voids_by_host: BTreeMap<String, Vec<[f64; 6]>> = BTreeMap::new();
+    for el in &elements {
+        if matches!(el.kind, BimElementKind::Door | BimElementKind::Window) {
+            if let (Some(hid), Some(pos)) = (&el.host_id, el.line_xy.first()) {
+                let bz = el
+                    .storey_id
+                    .as_ref()
+                    .and_then(|s| level_z.get(s))
+                    .copied()
+                    .unwrap_or(0.0);
+                let hw = el.width_m.unwrap_or(0.90) * 0.5;
+                let sill = el.sill_m.unwrap_or(0.0);
+                let h = el.height_m.unwrap_or(2.10);
+                voids_by_host.entry(hid.clone()).or_default().push([
+                    pos[0] - hw,
+                    pos[1] - 0.25,
+                    bz + sill,
+                    pos[0] + hw,
+                    pos[1] + 0.25,
+                    bz + sill + h,
+                ]);
+            }
+        }
+    }
+
+    for el in &mut elements {
+        if !el.is_opaque && el.grep.is_none() {
+            let bz = el
+                .storey_id
+                .as_ref()
+                .and_then(|s| level_z.get(s))
+                .copied()
+                .unwrap_or(0.0);
+            let voids = voids_by_host.get(&el.id).cloned().unwrap_or_default();
+            let g = regenerate_element_grep(el, bz, voids);
+            if !g.vertices.is_empty() {
+                el.grep = Some(g);
+            }
+        }
+    }
+
+    let mut walls = Vec::new();
+    let mut openings = Vec::new();
+    let mut slabs = Vec::new();
+    let mut roofs = Vec::new();
+    let mut stairs = Vec::new();
+    let mut railings = Vec::new();
+    let mut spaces = Vec::new();
+    let mut fixtures = Vec::new();
+    let mut opaque_elements = Vec::new();
+
+    for el in &elements {
+        if el.is_opaque || matches!(el.kind, BimElementKind::UnknownOpaque) {
+            opaque_elements.push(OpaqueElementRecord {
+                id: el.id.clone(),
+                element_id: el.element_id,
+                category: el.category.clone(),
+                name: el.name.clone(),
+                byte_len: el
+                    .original_blob_hex
+                    .as_ref()
+                    .map(|h| h.len() / 2)
+                    .unwrap_or(0),
+            });
+            continue;
+        }
+        match el.kind {
+            BimElementKind::Wall | BimElementKind::CurtainWall => {
+                walls.push(CanonicalWall {
+                    id: el.id.clone(),
+                    storey_id: el.storey_id.clone(),
+                    name: el.name.clone(),
+                    line_xy: el.line_xy.clone(),
+                    thickness_m: el.thickness_m.unwrap_or(0.20),
+                    height_m: el.height_m.unwrap_or(2.80),
+                    structural_role: el
+                        .structural_role
+                        .clone()
+                        .unwrap_or_else(|| "partition".into()),
+                    is_external: el.is_external,
+                    locked: el.locked,
+                    grep: el.grep.clone(),
+                });
+            }
+            BimElementKind::Door | BimElementKind::Window => {
+                let pos = el.line_xy.first().copied().unwrap_or([0.0, 0.0]);
+                openings.push(CanonicalOpening {
+                    id: el.id.clone(),
+                    kind: if matches!(el.kind, BimElementKind::Window) {
+                        "window".into()
+                    } else {
+                        "door".into()
+                    },
+                    storey_id: el.storey_id.clone(),
+                    host_id: el.host_id.clone(),
+                    name: el.name.clone(),
+                    position_xy: pos,
+                    width_m: el.width_m.unwrap_or(0.90),
+                    height_m: el.height_m.unwrap_or(2.10),
+                    sill_m: el.sill_m.unwrap_or(0.0),
+                    rotation_rad: el.rotation_rad.unwrap_or(0.0),
+                });
+            }
+            BimElementKind::Floor | BimElementKind::Ceiling => {
+                slabs.push(CanonicalSlab {
+                    id: el.id.clone(),
+                    kind: if matches!(el.kind, BimElementKind::Ceiling) {
+                        "ceiling".into()
+                    } else {
+                        "floor".into()
+                    },
+                    storey_id: el.storey_id.clone(),
+                    name: el.name.clone(),
+                    polygon_xy: el.polygon_xy.clone(),
+                    holes_xy: el.holes_xy.clone(),
+                    thickness_m: el.thickness_m.unwrap_or(0.20),
+                    elevation_offset_m: el.elevation_m.unwrap_or(0.0),
+                    grep: el.grep.clone(),
+                });
+            }
+            BimElementKind::Roof => {
+                roofs.push(CanonicalSlab {
+                    id: el.id.clone(),
+                    kind: "roof".into(),
+                    storey_id: el.storey_id.clone(),
+                    name: el.name.clone(),
+                    polygon_xy: el.polygon_xy.clone(),
+                    holes_xy: el.holes_xy.clone(),
+                    thickness_m: el.thickness_m.unwrap_or(0.25),
+                    elevation_offset_m: el.elevation_m.unwrap_or(0.0),
+                    grep: el.grep.clone(),
+                });
+            }
+            BimElementKind::Stair => {
+                stairs.push(CanonicalStair {
+                    id: el.id.clone(),
+                    storey_id: el.storey_id.clone(),
+                    name: el.name.clone(),
+                    polygon_xy: el.polygon_xy.clone(),
+                    width_m: el.width_m.unwrap_or(1.10),
+                    height_m: el.height_m.unwrap_or(3.00),
+                    riser_count: el.riser_count.unwrap_or(17),
+                    tread_depth_m: el.tread_depth_m.unwrap_or(0.28),
+                });
+            }
+            BimElementKind::Railing => {
+                railings.push(CanonicalRailing {
+                    id: el.id.clone(),
+                    storey_id: el.storey_id.clone(),
+                    name: el.name.clone(),
+                    line_xy: el.line_xy.clone(),
+                    height_m: el.height_m.unwrap_or(1.05),
+                });
+            }
+            BimElementKind::Room => {
+                let area = polygon_area_abs(&el.polygon_xy);
+                spaces.push(CanonicalSpace {
+                    id: el.id.clone(),
+                    storey_id: el.storey_id.clone(),
+                    name: el.name.clone(),
+                    polygon_xy: el.polygon_xy.clone(),
+                    area_sqm: (area * 1000.0).round() / 1000.0,
+                    height_m: el.height_m,
+                    parameters: el.parameters.clone(),
+                });
+            }
+            BimElementKind::Fixture => {
+                let pos = el.line_xy.first().copied().unwrap_or([0.0, 0.0]);
+                fixtures.push(CanonicalFixture {
+                    id: el.id.clone(),
+                    storey_id: el.storey_id.clone(),
+                    name: el.name.clone(),
+                    family_name: el.family_name.clone().unwrap_or_default(),
+                    type_name: el.type_name.clone().unwrap_or_default(),
+                    fixture_kind: el
+                        .fixture_kind
+                        .clone()
+                        .unwrap_or_else(|| "furniture".into()),
+                    position_xy: pos,
+                    width_m: el.width_m.unwrap_or(0.60),
+                    depth_m: el.depth_m.unwrap_or(0.60),
+                    height_m: el.height_m.unwrap_or(0.85),
+                    sill_m: el.sill_m.unwrap_or(0.0),
+                    rotation_rad: el.rotation_rad.unwrap_or(0.0),
+                    grep: el.grep.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    let mut plan_projections_2d = Vec::with_capacity(storeys.len());
+    for st in &storeys {
+        plan_projections_2d.push(project_storey_plan_2d(
+            &st.id,
+            st.elevation_m.value + 1.20,
+            &elements,
+        ));
+    }
+
+    let verified_write = is_verified_write_version(basic_file_info.format_year);
+    if !verified_write {
+        report_entries.push(FileReportEntry {
+            code: "write_disabled_unverified_year".into(),
+            severity: "warning".into(),
+            message_he: format!(
+                "גרסת הפורמט {} זמינה לקריאה ולייצוא פתוח בלבד; כתיבה בינארית ישירה מושבתת עד לאימות מלא.",
+                basic_file_info.format_year
+            ),
+            message_en: format!(
+                "Format year {} is readable and exportable to open formats; direct binary write is disabled until verified.",
+                basic_file_info.format_year
+            ),
+            element_id: None,
+        });
+    }
+    if basic_file_info.is_workshared {
+        report_entries.push(FileReportEntry {
+            code: "workshared_model".into(),
+            severity: "info".into(),
+            message_he: "זוהה מודל שיתופי (Workshared); בכתיבה ייווצר עותק עצמאי מנותק מהקובץ המרכזי.".into(),
+            message_en: "Workshared model detected; writing will produce a detached standalone copy.".into(),
+            element_id: None,
+        });
+    }
+
+    let file_report = FileReport {
+        format: file_ext_hint.to_ascii_lowercase(),
+        format_year: basic_file_info.format_year,
+        file_kind: basic_file_info.file_kind.clone(),
+        is_workshared: basic_file_info.is_workshared,
+        is_64bit_element_ids: basic_file_info.is_64bit_element_ids,
+        verified_write_supported: verified_write,
+        detached_from_central: false,
+        elem_record_width,
+        total_elements: elements.len(),
+        opaque_elements: opaque_elements.len(),
+        stream_count: cfbf.stream_paths().len(),
+        linked_models: linked_models.len(),
+        entries: report_entries,
+    };
+
+    // Ensure element bbox helper stays referenced for public consumers.
+    let _ = elements.first().map(|e| element_bbox_m(e, 0.0));
+
+    Ok(CanonicalDocument {
+        schema_version: "1.0.0".into(),
+        source_format: file_ext_hint.to_ascii_lowercase(),
+        format_year: basic_file_info.format_year,
+        file_kind: basic_file_info.file_kind.clone(),
+        basic_file_info,
+        preview,
+        linked_models,
+        part_atom,
+        survey_offset_m,
+        true_north_rad,
+        schema_registry,
+        storeys,
+        walls,
+        openings,
+        slabs,
+        roofs,
+        stairs,
+        railings,
+        spaces,
+        fixtures,
+        family_symbols,
+        opaque_elements,
+        plan_projections_2d,
+        file_report,
+        elements,
+    })
+}
+
+pub fn polygon_area_abs(pts: &[[f64; 2]]) -> f64 {
+    if pts.len() < 3 {
+        return 0.0;
+    }
+    let mut sum = 0.0f64;
+    for i in 0..pts.len() {
+        let j = (i + 1) % pts.len();
+        sum += pts[i][0] * pts[j][1] - pts[j][0] * pts[i][1];
+    }
+    (sum * 0.5).abs()
+}

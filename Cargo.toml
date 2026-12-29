@@ -1,0 +1,43 @@
+[package]
+name = "nimer-bim-codec"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.82"
+license = "Apache-2.0"
+description = "Compact MS-CFB BIM (.rvt / .rfa / .rte) container reader, dynamic schema compiler, surgical delta writer, schema-diff analyzer, and 2D/3D projector in Rust and WebAssembly"
+repository = "https://github.com/roeehrl/nimer-bim-codec"
+readme = "README.md"
+keywords = ["bim", "cfb", "ole", "cad", "wasm"]
+categories = ["parser-implementations", "encoding", "graphics", "wasm"]
+
+[lib]
+name = "nimer_bim_codec"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "nimer-bim-codec"
+path = "src/bin/nimer-bim-codec.rs"
+
+[features]
+default = []
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+uuid = { version = "1.10", default-features = false, features = ["std", "serde", "v5"] }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = 3
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
