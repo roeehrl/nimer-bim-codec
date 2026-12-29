@@ -573,7 +573,8 @@ fn s1_decoder_handles_labels_foundation_curtain_sleeve_blast_sill_and_railing() 
     assert_eq!(wall.name, "קיר חוץ 25");
     assert_eq!(wall.storey_id.as_deref(), Some("bim-0-102"));
 
-    assert!(!dec.elements.iter().any(|e| e.element_id == 300));
+    let facade_panel = dec.elements.iter().find(|e| e.element_id == 300).unwrap();
+    assert_eq!(facade_panel.fixture_kind.as_deref(), Some("facade_panel"));
     let glazed = dec.elements.iter().find(|e| e.element_id == 301).unwrap();
     assert_eq!(
         glazed
@@ -600,4 +601,314 @@ fn s1_decoder_handles_labels_foundation_curtain_sleeve_blast_sill_and_railing() 
 
     let rail = dec.elements.iter().find(|e| e.element_id == 306).unwrap();
     assert_eq!(rail.line_xy.len(), 4);
+}
+
+#[test]
+fn elem_table_resync_design_options_brep_rooms_stairs_and_fixtures() {
+    use nimer_bim_codec::db::BimElementKind;
+    use nimer_bim_codec::real_rvt::{
+        decode_real_elem_table, decode_real_partition_with_graph, prescan_real_partition_labels,
+        GlobalLabelGraph, CAT_CASEWORK, CAT_CURTAIN_PANELS, CAT_FURNITURE, CAT_LEVELS,
+        CAT_PLUMBING, CAT_ROOMS, CAT_STAIRS_LANDINGS, CAT_STAIRS_RUNS, CAT_WALLS,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. 64-bit ElemTable with duplicated ID at +20 and a 7-byte mid-stream variable gap
+    let mut et = Vec::new();
+    et.extend_from_slice(&0x05C9u16.to_le_bytes());
+    et.extend_from_slice(&80u32.to_le_bytes());
+    let mut live_set = BTreeSet::new();
+    let push_row = |buf: &mut Vec<u8>, id: u64| {
+        let mut r = vec![0u8; 40];
+        r[0..8].copy_from_slice(&id.to_le_bytes());
+        r[20..28].copy_from_slice(&id.to_le_bytes());
+        buf.extend_from_slice(&r);
+    };
+    for id in 500u64..540u64 {
+        push_row(&mut et, id);
+        live_set.insert(id);
+    }
+    et.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03]); // gap
+    for id in 540u64..580u64 {
+        push_row(&mut et, id);
+        live_set.insert(id);
+    }
+    let et_stream = gzip_member_with_custom_trailer(&et, &[0; 8]);
+    let (rec_w, is_64, parsed_et) = decode_real_elem_table(&et_stream, 2026).expect("elem table");
+    assert_eq!(rec_w, 40);
+    assert!(is_64);
+    assert_eq!(parsed_et.len(), 80);
+    assert!(parsed_et.iter().any(|e| e.element_id == 579));
+
+    // 2. Build S1 + S2 partition testing live filter, design_option_id filter, B-Rep room loop,
+    // tilted wall axis, stair run/landing, curtain door, and fixture taxonomy.
+    let mut s1 = Vec::new();
+    let mut s2 = Vec::new();
+    let hdr_opt = |eid: u64, cat: i32, opt: i64, refs: &[u64], bb: Option<[f64; 6]>| -> Vec<u8> {
+        let mut h = build_s1_header_64(eid, cat, -1, refs, bb);
+        // body starts at offset 12 inside h; design_option_id is at body[38..46]
+        h[12 + 38..12 + 46].copy_from_slice(&opt.to_le_bytes());
+        h
+    };
+    let ft = |m: f64| m / 0.3048;
+
+    // Level 1 (eid 501, 0.0m) & Level 2 (eid 502, 3.3m)
+    for (eid, name, elev_m) in [(501u64, "קומת קרקע", 0.0f64), (502u64, "קומה 1", 3.3f64)]
+    {
+        s1.extend_from_slice(&hdr_opt(eid, CAT_LEVELS, -1, &[], None));
+        let mut lb = vec![0u8; 460];
+        let z_off = lb.len() - 56;
+        lb[z_off..z_off + 8].copy_from_slice(&ft(elev_m).to_le_bytes());
+        let n_off = lb.len() - 24;
+        lb[n_off..n_off + 8].copy_from_slice(&1.0f64.to_le_bytes());
+        let u = utf16le_prefixed(name);
+        lb[16..16 + u.len()].copy_from_slice(&u);
+        s2.extend_from_slice(&build_s2_block_64(eid, &lb));
+    }
+
+    // Deleted wall (eid 999 NOT in live_set) -> must be dropped
+    s1.extend_from_slice(&hdr_opt(
+        999,
+        CAT_WALLS,
+        -1,
+        &[501],
+        Some([0.0, 0.0, 0.0, 4.0, 0.2, 3.0]),
+    ));
+    // Secondary design-option wall (eid 510, opt = 777 > 0) -> must be dropped
+    s1.extend_from_slice(&hdr_opt(
+        510,
+        CAT_WALLS,
+        777,
+        &[501],
+        Some([0.0, 1.0, 0.0, 4.0, 1.2, 3.0]),
+    ));
+    // Live main-model wall with both BASE (501) and TOP (502) refs -> must assign to 501 (not 502!)
+    s1.extend_from_slice(&hdr_opt(
+        511,
+        CAT_WALLS,
+        -1,
+        &[502, 501],
+        Some([10.0, 10.0, 0.0, 10.35, 16.0, 3.3]),
+    ));
+    // Attach two vertical planar faces tilted slightly along +Y, 0.25m apart
+    let mut wb = vec![0u8; 400];
+    let push_vface =
+        |buf: &mut Vec<u8>, off: usize, px: f64, py: f64, pz: f64, vx: f64, vy: f64| {
+            let vals = [ft(px), ft(py), ft(pz), 0.0, 0.0, 1.0, vx, vy, 0.0];
+            for (i, v) in vals.iter().enumerate() {
+                buf[off + i * 8..off + i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            }
+        };
+    push_vface(&mut wb, 140, 10.05, 10.2, 0.0, 0.0, 1.0);
+    push_vface(&mut wb, 220, 10.30, 15.8, 0.0, 0.0, 1.0);
+    s2.extend_from_slice(&build_s2_block_64(511, &wb));
+
+    // Live L-shaped room (eid 512) with 6-vertex -174-byte tail polygon
+    s1.extend_from_slice(&hdr_opt(
+        512,
+        CAT_ROOMS,
+        -1,
+        &[501],
+        Some([0.0, 0.0, 0.0, 4.0, 4.0, 2.44]),
+    ));
+    let verts: [[f64; 2]; 6] = [
+        [0.0, 0.0],
+        [4.0, 0.0],
+        [4.0, 2.0],
+        [2.0, 2.0],
+        [2.0, 4.0],
+        [0.0, 4.0],
+    ];
+    let mut rb = vec![0u8; 200 + verts.len() * 174 + 72];
+    let rlen = rb.len();
+    for (i, v) in verts.iter().rev().enumerate() {
+        let o = rlen - 72 - i * 174;
+        rb[o..o + 8].copy_from_slice(&ft(v[0]).to_le_bytes());
+        rb[o + 8..o + 16].copy_from_slice(&ft(v[1]).to_le_bytes());
+        rb[o + 16..o + 24].copy_from_slice(&ft(2.44).to_le_bytes());
+    }
+    let rlbl = utf16le_prefixed("מגורים");
+    rb[16..16 + rlbl.len()].copy_from_slice(&rlbl);
+    s2.extend_from_slice(&build_s2_block_64(512, &rb));
+
+    // Component stair run (513) & landing (514)
+    s1.extend_from_slice(&hdr_opt(
+        513,
+        CAT_STAIRS_RUNS,
+        -1,
+        &[501],
+        Some([5.0, 5.0, 0.0, 6.0, 7.6, 1.65]),
+    ));
+    s1.extend_from_slice(&hdr_opt(
+        514,
+        CAT_STAIRS_LANDINGS,
+        -1,
+        &[501],
+        Some([5.0, 7.6, 1.50, 7.2, 8.7, 1.65]),
+    ));
+
+    // Curtain panel door (515)
+    s1.extend_from_slice(&hdr_opt(
+        515,
+        CAT_CURTAIN_PANELS,
+        -1,
+        &[501],
+        Some([8.0, 10.0, 0.0, 9.0, 10.1, 2.2]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(
+        515,
+        &utf16le_prefixed("דלת כניסה ראשית בניין"),
+    ));
+
+    // Fixtures: rug (516), kitchen casework (517), washer (518), round coffee table (519),
+    // chair (520), floor drain clutter (521 -> skipped)
+    s1.extend_from_slice(&hdr_opt(
+        516,
+        CAT_FURNITURE,
+        -1,
+        &[501],
+        Some([1.0, 1.0, 0.0, 3.0, 3.2, 0.15]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(516, &utf16le_prefixed("FU_Rug")));
+    s1.extend_from_slice(&hdr_opt(
+        517,
+        CAT_CASEWORK,
+        -1,
+        &[501],
+        Some([10.0, 1.0, 0.0, 13.4, 3.6, 1.74]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(517, &utf16le_prefixed("Kitchen Unit")));
+    s1.extend_from_slice(&hdr_opt(
+        518,
+        CAT_PLUMBING,
+        -1,
+        &[501],
+        Some([14.0, 1.0, 0.0, 14.6, 1.6, 0.85]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(
+        518,
+        &utf16le_prefixed("Wash-Dry Closet"),
+    ));
+    s1.extend_from_slice(&hdr_opt(
+        519,
+        CAT_FURNITURE,
+        -1,
+        &[501],
+        Some([2.0, 2.0, 0.0, 3.0, 3.0, 0.32]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(519, &utf16le_prefixed("Table - Round")));
+    s1.extend_from_slice(&hdr_opt(
+        520,
+        CAT_FURNITURE,
+        -1,
+        &[501],
+        Some([3.5, 2.0, 0.0, 4.03, 2.53, 0.89]),
+    ));
+    s1.extend_from_slice(&hdr_opt(
+        521,
+        CAT_PLUMBING,
+        -1,
+        &[501],
+        Some([6.0, 6.0, 0.0, 6.15, 6.15, 0.40]),
+    ));
+
+    let mut payload = s1;
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&s2);
+    let stream = gzip_member_with_custom_trailer(&payload, &[0x11, 0x22, 0x33, 0x44]);
+
+    let mut graph = GlobalLabelGraph::default();
+    prescan_real_partition_labels(&stream, true, Some(&live_set), &mut graph);
+    let dec = decode_real_partition_with_graph(
+        &stream,
+        "Partitions/0",
+        2026,
+        true,
+        Some(&live_set),
+        Some(&graph),
+    )
+    .expect("decode v0.2.7");
+
+    assert!(!dec.elements.iter().any(|e| e.element_id == 999));
+    assert!(!dec.elements.iter().any(|e| e.element_id == 510));
+
+    let wall = dec.elements.iter().find(|e| e.element_id == 511).unwrap();
+    assert_eq!(wall.storey_id.as_deref(), Some("bim-0-501"));
+    assert!((wall.thickness_m.unwrap_or(0.0) - 0.25).abs() < 0.02);
+    assert_eq!(wall.structural_role.as_deref(), Some("load_bearing"));
+
+    let room = dec.elements.iter().find(|e| e.element_id == 512).unwrap();
+    assert_eq!(room.polygon_xy.len(), 6);
+    assert_eq!(
+        room.parameters
+            .get("exact_brep_polygon")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+
+    let stair = dec.elements.iter().find(|e| e.element_id == 513).unwrap();
+    assert_eq!(
+        stair
+            .parameters
+            .get("is_stair_run")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let landing = dec.elements.iter().find(|e| e.element_id == 514).unwrap();
+    assert_eq!(
+        landing
+            .parameters
+            .get("is_stair_landing")
+            .and_then(|v| v.as_bool()),
+        Some(true)
+    );
+    let cdoor = dec.elements.iter().find(|e| e.element_id == 515).unwrap();
+    assert_eq!(cdoor.kind, BimElementKind::Door);
+
+    assert_eq!(
+        dec.elements
+            .iter()
+            .find(|e| e.element_id == 516)
+            .unwrap()
+            .fixture_kind
+            .as_deref(),
+        Some("rug")
+    );
+    assert_eq!(
+        dec.elements
+            .iter()
+            .find(|e| e.element_id == 517)
+            .unwrap()
+            .fixture_kind
+            .as_deref(),
+        Some("kitchen_counter")
+    );
+    assert_eq!(
+        dec.elements
+            .iter()
+            .find(|e| e.element_id == 518)
+            .unwrap()
+            .fixture_kind
+            .as_deref(),
+        Some("washer")
+    );
+    assert_eq!(
+        dec.elements
+            .iter()
+            .find(|e| e.element_id == 519)
+            .unwrap()
+            .fixture_kind
+            .as_deref(),
+        Some("coffee_table_round")
+    );
+    assert_eq!(
+        dec.elements
+            .iter()
+            .find(|e| e.element_id == 520)
+            .unwrap()
+            .fixture_kind
+            .as_deref(),
+        Some("chair")
+    );
+    assert!(!dec.elements.iter().any(|e| e.element_id == 521));
 }

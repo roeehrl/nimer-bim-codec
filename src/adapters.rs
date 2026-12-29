@@ -842,6 +842,31 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         .iter()
         .map(|(id, _, z)| (id.clone(), *z))
         .collect();
+    let level_id_by_eid: BTreeMap<u64, String> = level_list
+        .iter()
+        .filter_map(|(id, _, _)| {
+            let eid = id.rsplit('-').next()?.parse::<u64>().ok()?;
+            Some((eid, id.clone()))
+        })
+        .collect();
+    for el in &mut elements {
+        if matches!(el.kind, BimElementKind::Level) {
+            continue;
+        }
+        let needs_fix = match el.storey_id.as_deref() {
+            Some(sid) => !level_z.contains_key(sid),
+            None => false,
+        };
+        if needs_fix {
+            if let Some(sid) = el.storey_id.as_deref() {
+                if let Some(eid) = sid.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()) {
+                    if let Some(canon_sid) = level_id_by_eid.get(&eid) {
+                        el.storey_id = Some(canon_sid.clone());
+                    }
+                }
+            }
+        }
+    }
 
     let mut storeys = Vec::with_capacity(level_list.len());
     for (idx, (id, name, z)) in level_list.iter().enumerate() {
@@ -1338,7 +1363,8 @@ pub fn clip_overlapping_room_boxes(elements: &mut Vec<BimElement>) {
             }
         }
 
-        // Pass 2: clip smaller overlapping rooms/shafts out of larger rectangular rooms.
+        // Pass 2: clip smaller overlapping rooms/shafts out of larger fallback rectangular boxes
+        // (never mutate exact B-Rep room polygons).
         for pos_s in 0..sorted.len() {
             let (s_idx, s_area) = sorted[pos_s];
             if drop_set.contains(&s_idx) {
@@ -1349,6 +1375,14 @@ pub fn clip_overlapping_room_boxes(elements: &mut Vec<BimElement>) {
             };
             for &(l_idx, l_area) in sorted.iter().skip(pos_s + 1) {
                 if drop_set.contains(&l_idx) || l_area <= 1e-4 {
+                    continue;
+                }
+                if elements[l_idx]
+                    .parameters
+                    .get("exact_brep_polygon")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
                     continue;
                 }
                 let Some(lbb) = rect_bounds_if_aabb(&elements[l_idx].polygon_xy) else {

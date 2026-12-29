@@ -447,7 +447,20 @@ pub fn decode_partition_payload(raw: &[u8]) -> Option<PartitionPayload> {
 pub fn classify_fixture_kind(family_name: &str, type_name: &str, category: &str) -> Option<String> {
     let s = format!("{family_name} {type_name} {category}").to_ascii_lowercase();
     let he = format!("{family_name} {type_name} {category}");
-    if s.contains("toilet") || s.contains("wc") || s.contains("asla") || he.contains("אסל") {
+    if s.contains("rug") || s.contains("carpet") || he.contains("שטיח") {
+        Some("rug".into())
+    } else if s.contains("washer")
+        || s.contains("washing")
+        || s.contains("wash-dry")
+        || s.contains("dryer")
+        || s.contains("laundry")
+        || he.contains("מכונת כביסה")
+        || he.contains("כביסה")
+        || he.contains("מייבש")
+    {
+        Some("washer".into())
+    } else if s.contains("toilet") || s.contains("wc") || s.contains("asla") || he.contains("אסל")
+    {
         Some("wc".into())
     } else if s.contains("bathtub") || s.contains("bath") || he.contains("אמבט") {
         Some("bath".into())
@@ -455,6 +468,8 @@ pub fn classify_fixture_kind(family_name: &str, type_name: &str, category: &str)
         Some("shower".into())
     } else if (s.contains("kitchen") && s.contains("sink")) || he.contains("כיור מטבח") {
         Some("kitchen_sink".into())
+    } else if s.contains("kitchen") || he.contains("מטבח") {
+        Some("kitchen_counter".into())
     } else if s.contains("vanity") {
         Some("vanity_sink".into())
     } else if s.contains("sink")
@@ -469,12 +484,21 @@ pub fn classify_fixture_kind(family_name: &str, type_name: &str, category: &str)
         Some("bed_single".into())
     } else if s.contains("sofa") || s.contains("couch") || he.contains("ספה") {
         Some("sofa".into())
-    } else if s.contains("armchair") || he.contains("כורסא") {
+    } else if s.contains("armchair") || he.contains("כורסא") || he.contains("כורסה") {
         Some("armchair".into())
-    } else if s.contains("dining") || he.contains("פינת אוכל") {
+    } else if s.contains("chair")
+        || s.contains("stool")
+        || he.contains("כסא")
+        || he.contains("שרפרף")
+    {
+        Some("chair".into())
+    } else if s.contains("dining") || s.contains("parallel 45") || he.contains("פינת אוכל")
+    {
         Some("dining_table".into())
     } else if s.contains("desk") || he.contains("שולחן עבודה") {
         Some("desk".into())
+    } else if s.contains("round") && s.contains("table") {
+        Some("coffee_table_round".into())
     } else if s.contains("tv") || s.contains("media") || he.contains("מזנון") {
         Some("media_console".into())
     } else if s.contains("stove")
@@ -485,9 +509,6 @@ pub fn classify_fixture_kind(family_name: &str, type_name: &str, category: &str)
         Some("stove".into())
     } else if s.contains("fridge") || s.contains("refrigerator") || he.contains("מקרר") {
         Some("refrigerator".into())
-    } else if s.contains("washer") || s.contains("laundry") || he.contains("מכונת כביסה")
-    {
-        Some("washer".into())
     } else if s.contains("cabinet") || s.contains("wardrobe") || he.contains("ארון") {
         Some("cabinet".into())
     } else {
