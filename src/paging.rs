@@ -15,7 +15,7 @@ use flate2::Compression;
 use std::io::{Read, Write};
 
 pub const DEFAULT_PAGE_SIZE: usize = 65_249;
-pub const MAX_INFLATED_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_INFLATED_BYTES: usize = 768 * 1024 * 1024;
 const PAGED_MAGIC: &[u8; 4] = b"NPGE";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

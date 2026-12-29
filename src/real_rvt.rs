@@ -23,8 +23,8 @@ use crate::paging::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Bounded per-partition inflation cap (160 MiB) so large multi-discipline containers stay safe.
-pub const MAX_PART_INFLATE: usize = 160 * 1024 * 1024;
+/// Bounded per-partition inflation cap (768 MiB) so large multi-discipline containers stay safe.
+pub const MAX_PART_INFLATE: usize = 768 * 1024 * 1024;
 
 // Standard negative i32 category IDs observed in binary element headers.
 pub const CAT_WALLS: i32 = -2_000_011;
@@ -233,16 +233,15 @@ pub fn decode_real_partition(
         .unwrap_or(0);
 
     // 1. Parse Section 1 (`ElemRecHeader`) with resync on header magic + 48B 3D world BBoxes.
-    let (headers, s1_end) = scan_section1_headers(data, is_64bit);
+    let (headers, s2_ranges) = scan_section1_headers(data, is_64bit);
     let has_s1_headers = headers.len() >= 4;
 
-    // 2. Walk self-framed `[eid][hash][rlen][body][rlen]` blocks in Section 2.
-    let block_start = if has_s1_headers {
-        s1_end.min(data.len())
+    // 2. Walk self-framed `[eid][hash][rlen][body][rlen]` blocks across all Section 2 ranges.
+    let blocks = if has_s1_headers {
+        walk_framed_blocks_in_ranges(data, &s2_ranges, is_64bit)
     } else {
-        0
+        walk_framed_blocks(data, 0, is_64bit)
     };
-    let blocks = walk_framed_blocks(data, block_start, is_64bit);
     if blocks.is_empty() && headers.is_empty() {
         return None;
     }
@@ -276,12 +275,10 @@ fn build_from_s1_headers(
     let mut blocks_by_eid: BTreeMap<u64, (usize, usize, usize, usize)> = BTreeMap::new();
     let mut labels_by_eid: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for &(eid, fstart, bstart, bend, fend) in blocks {
-        blocks_by_eid
-            .entry(eid)
-            .or_insert((fstart, bstart, bend, fend));
+        blocks_by_eid.insert(eid, (fstart, bstart, bend, fend));
         let lbls = extract_clean_labels(&data[bstart..bend]);
         if !lbls.is_empty() {
-            labels_by_eid.entry(eid).or_insert(lbls);
+            labels_by_eid.insert(eid, lbls);
         }
     }
 
@@ -298,6 +295,13 @@ fn build_from_s1_headers(
         };
         if matches!(kind, BimElementKind::Level) {
             if !h.owner_view_is_none || (!is_64bit && h.class_tag == -32768) {
+                continue;
+            }
+            if let Some(&(_, bs, be, _)) = blocks_by_eid.get(&h.eid) {
+                if be.saturating_sub(bs) < 400 {
+                    continue;
+                }
+            } else if headers.len() > 32 {
                 continue;
             }
             let own_lbls: Vec<String> = labels_by_eid
@@ -514,6 +518,7 @@ fn build_from_s1_headers(
 
     // Emit physical placed elements with true world-space coordinates.
     let mut wall_bboxes: Vec<(String, String, [f64; 4])> = Vec::new();
+    let mut opening_bbox_xy: BTreeMap<String, (f64, f64)> = BTreeMap::new();
     let ox = survey_offset_m[0];
     let oy = survey_offset_m[1];
 
@@ -531,10 +536,16 @@ fn build_from_s1_headers(
         };
         let id = format!("bim-{partition_id}-{eid}", eid = h.eid);
         let lbls = resolve_labels(h, &labels_by_eid);
-        let primary_name = lbls
-            .first()
-            .cloned()
-            .unwrap_or_else(|| default_kind_label(&kind, h.eid));
+        let (primary_name, room_number) = if matches!(kind, BimElementKind::Room) {
+            pick_room_name_and_number(&lbls, h.eid)
+        } else {
+            (
+                lbls.first()
+                    .cloned()
+                    .unwrap_or_else(|| default_kind_label(&kind, h.eid)),
+                None,
+            )
+        };
         let fam_name = lbls.get(1).cloned().or_else(|| {
             if matches!(
                 kind,
@@ -559,6 +570,10 @@ fn build_from_s1_headers(
         el.storey_id = Some(storey_id.clone());
         el.family_name = fam_name.clone();
         el.type_name = Some(primary_name.clone());
+        if let Some(rn) = room_number {
+            el.parameters
+                .insert("room_number".into(), serde_json::json!(rn));
+        }
 
         let low = primary_name.to_ascii_lowercase();
         let is_mamad = primary_name.contains("ממ\"ד")
@@ -599,7 +614,7 @@ fn build_from_s1_headers(
                 el.line_xy = vec![a, b];
                 el.thickness_m = Some(thick);
                 el.height_m = Some(height);
-                el.elevation_m = Some((z0 - level_elev).max(-2.0));
+                el.elevation_m = Some((z0 - level_elev).clamp(-15.0, 15.0));
                 el.structural_role = Some(if is_mamad {
                     "shelter".into()
                 } else if thick >= 0.22
@@ -658,6 +673,7 @@ fn build_from_s1_headers(
                 } else {
                     0.0
                 });
+                opening_bbox_xy.insert(id.clone(), (dx, dy));
                 // Match host wall by XY overlap on same storey.
                 el.host_id = wall_bboxes
                     .iter()
@@ -724,6 +740,11 @@ fn build_from_s1_headers(
                 let w = dx.clamp(0.15, 12.0);
                 let d = dy.clamp(0.15, 12.0);
                 let h_m = dz.clamp(0.15, 8.0);
+                let mat = if fkind == "column" || fkind == "beam" {
+                    "concrete"
+                } else {
+                    "wood"
+                };
                 el.kind = BimElementKind::Fixture;
                 el.fixture_kind = Some(fkind);
                 el.line_xy = vec![[cx, cy]];
@@ -733,7 +754,7 @@ fn build_from_s1_headers(
                 el.sill_m = Some((z0 - level_elev).max(0.0));
                 el.rotation_rad = Some(0.0);
                 let poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-                el.grep = Some(extrude_polygon_prism(&poly, z0, z1, "wood"));
+                el.grep = Some(extrude_polygon_prism(&poly, z0, z1, mat));
             }
             _ => continue,
         }
@@ -769,48 +790,55 @@ fn build_from_s1_headers(
             },
         );
         elements.push(el);
-        if elements.len() >= 25_000 {
+        if elements.len() >= 60_000 {
             break;
         }
     }
 
-    // Second pass: assign host walls for doors/windows created before their host wall appeared.
-    let wall_boxes_final: Vec<(String, String, [f64; 4])> = elements
+    // Second pass: assign host walls for doors/windows and align rotation/width along host wall.
+    let wall_segs_final: Vec<(String, String, [f64; 2], [f64; 2])> = elements
         .iter()
         .filter(|e| {
             matches!(e.kind, BimElementKind::Wall | BimElementKind::CurtainWall)
                 && e.line_xy.len() >= 2
         })
         .map(|w| {
-            let half_t = w.thickness_m.unwrap_or(0.20) * 0.5;
-            let [a, b] = [w.line_xy[0], w.line_xy[1]];
             (
                 w.id.clone(),
                 w.storey_id.clone().unwrap_or_default(),
-                [
-                    a[0].min(b[0]) - half_t,
-                    a[1].min(b[1]) - half_t,
-                    a[0].max(b[0]) + half_t,
-                    a[1].max(b[1]) + half_t,
-                ],
+                w.line_xy[0],
+                w.line_xy[1],
             )
         })
         .collect();
+    let wall_segs_by_id: BTreeMap<&str, ([f64; 2], [f64; 2])> = wall_segs_final
+        .iter()
+        .map(|(wid, _, a, b)| (wid.as_str(), (*a, *b)))
+        .collect();
     for el in &mut elements {
-        if matches!(el.kind, BimElementKind::Door | BimElementKind::Window) && el.host_id.is_none()
-        {
-            if let Some(pt) = el.line_xy.first() {
-                let sid = el.storey_id.as_deref().unwrap_or("");
-                el.host_id = wall_boxes_final
-                    .iter()
-                    .find(|(_, wsid, wb)| {
-                        wsid == sid
-                            && pt[0] >= wb[0] - 0.55
-                            && pt[0] <= wb[2] + 0.55
-                            && pt[1] >= wb[1] - 0.55
-                            && pt[1] <= wb[3] + 0.55
-                    })
-                    .map(|(wid, _, _)| wid.clone());
+        if matches!(el.kind, BimElementKind::Door | BimElementKind::Window) {
+            if let Some(&pt) = el.line_xy.first() {
+                if el.host_id.is_none() {
+                    let sid = el.storey_id.as_deref().unwrap_or("");
+                    el.host_id = wall_segs_final
+                        .iter()
+                        .filter(|(_, wsid, _, _)| wsid == sid)
+                        .map(|(wid, _, a, b)| (wid, dist_point_to_segment(pt, *a, *b)))
+                        .filter(|(_, d)| *d <= 0.55)
+                        .min_by(|x, y| x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal))
+                        .map(|(wid, _)| wid.clone());
+                }
+                if let Some(hid) = el.host_id.as_deref() {
+                    if let Some(&(wa, wb)) = wall_segs_by_id.get(hid) {
+                        let rot = (wb[1] - wa[1]).atan2(wb[0] - wa[0]);
+                        el.rotation_rad = Some(rot);
+                        if let Some(&(odx, ody)) = opening_bbox_xy.get(&el.id) {
+                            let ux = rot.cos().abs();
+                            let uy = rot.sin().abs();
+                            el.width_m = Some((odx * ux + ody * uy).clamp(0.40, 6.0));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1092,11 +1120,14 @@ pub fn patch_real_partition_stream(
 }
 
 /// Walk Section 1 `ElemRecHeader` entries with resync on the constant record magic word.
-fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize) {
+/// Returns deduplicated headers (keeping the last occurrence per element ID) and all Section 2
+/// byte ranges sitting between or after Section 1 chunks.
+fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, Vec<(usize, usize)>) {
     let mut out = Vec::new();
+    let mut s2_ranges = Vec::new();
     let id_sz = if is_64bit { 8 } else { 4 };
     if data.len() < id_sz + 18 {
-        return (out, 0);
+        return (out, s2_ranges);
     }
     let first_rlen = u32::from_le_bytes([
         data[id_sz],
@@ -1105,7 +1136,7 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
         data[id_sz + 3],
     ]) as usize;
     if !(16..=65_536).contains(&first_rlen) || id_sz + 4 + first_rlen > data.len() {
-        return (out, 0);
+        return (out, s2_ranges);
     }
     let hdr_magic = [
         data[id_sz + 4],
@@ -1115,12 +1146,12 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
     ];
     // Confirm this really is a Section 1 header magic (2-byte tag + 0x0000).
     if hdr_magic[2] != 0 || hdr_magic[3] != 0 || (hdr_magic[0] == 0 && hdr_magic[1] == 0) {
-        return (out, 0);
+        return (out, s2_ranges);
     }
 
     let mut pos = 0usize;
     let mut last_good_end = 0usize;
-    while pos + id_sz + 16 <= data.len() && out.len() < 200_000 {
+    while pos + id_sz + 16 <= data.len() && out.len() < 650_000 {
         let eid_i = if is_64bit {
             i64::from_le_bytes([
                 data[pos],
@@ -1256,6 +1287,9 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
                                     ]) as usize
                                         == cand_rlen);
                             if tail_ok {
+                                if cand_pos > last_good_end + 16 {
+                                    s2_ranges.push((last_good_end, cand_pos));
+                                }
                                 pos = cand_pos;
                                 resynced = true;
                                 break;
@@ -1273,7 +1307,20 @@ fn scan_section1_headers(data: &[u8], is_64bit: bool) -> (Vec<HeaderInfo>, usize
             break;
         }
     }
-    (out, last_good_end)
+    if last_good_end < data.len() {
+        s2_ranges.push((last_good_end, data.len()));
+    }
+    let mut last_idx_by_eid: BTreeMap<u64, usize> = BTreeMap::new();
+    for (i, h) in out.iter().enumerate() {
+        last_idx_by_eid.insert(h.eid, i);
+    }
+    let deduped: Vec<HeaderInfo> = out
+        .into_iter()
+        .enumerate()
+        .filter(|(i, h)| last_idx_by_eid.get(&h.eid) == Some(i))
+        .map(|(_, h)| h)
+        .collect();
+    (deduped, s2_ranges)
 }
 
 /// Extract exact 48-byte `[min_x, min_y, min_z, max_x, max_y, max_z]` bbox in metres.
@@ -1388,51 +1435,67 @@ fn walk_framed_blocks(
     start_pos: usize,
     is_64bit: bool,
 ) -> Vec<(u64, usize, usize, usize, usize)> {
+    walk_framed_blocks_in_ranges(data, &[(start_pos, data.len())], is_64bit)
+}
+
+/// Walk self-framed `[eid][hash][rlen][body][rlen]` blocks across multiple byte ranges.
+fn walk_framed_blocks_in_ranges(
+    data: &[u8],
+    ranges: &[(usize, usize)],
+    is_64bit: bool,
+) -> Vec<(u64, usize, usize, usize, usize)> {
     let mut out = Vec::new();
     let id_sz = if is_64bit { 8 } else { 4 };
-    let mut pos = start_pos;
-    let n = data.len();
-    while pos + 12 <= n && out.len() < 250_000 {
-        let rlen =
-            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
-        if (12..=512_000).contains(&rlen) && pos + 4 + rlen + 4 <= n {
-            let tail = u32::from_le_bytes([
-                data[pos + 4 + rlen],
-                data[pos + 4 + rlen + 1],
-                data[pos + 4 + rlen + 2],
-                data[pos + 4 + rlen + 3],
-            ]) as usize;
-            if tail == rlen {
-                let pre_off = pos.saturating_sub(id_sz + 4);
-                let eid = if pos >= id_sz + 4 {
-                    if is_64bit {
-                        u64::from_le_bytes([
-                            data[pre_off],
-                            data[pre_off + 1],
-                            data[pre_off + 2],
-                            data[pre_off + 3],
-                            data[pre_off + 4],
-                            data[pre_off + 5],
-                            data[pre_off + 6],
-                            data[pre_off + 7],
-                        ])
+    for &(range_start, range_end) in ranges {
+        let mut pos = range_start.min(data.len());
+        let n = range_end.min(data.len());
+        while pos + 12 <= n && out.len() < 650_000 {
+            let rlen = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+                as usize;
+            if (12..=512_000).contains(&rlen) && pos + 4 + rlen + 4 <= n {
+                let tail = u32::from_le_bytes([
+                    data[pos + 4 + rlen],
+                    data[pos + 4 + rlen + 1],
+                    data[pos + 4 + rlen + 2],
+                    data[pos + 4 + rlen + 3],
+                ]) as usize;
+                if tail == rlen {
+                    let pre_off = pos.saturating_sub(id_sz + 4);
+                    let eid = if pos >= id_sz + 4 {
+                        if is_64bit {
+                            u64::from_le_bytes([
+                                data[pre_off],
+                                data[pre_off + 1],
+                                data[pre_off + 2],
+                                data[pre_off + 3],
+                                data[pre_off + 4],
+                                data[pre_off + 5],
+                                data[pre_off + 6],
+                                data[pre_off + 7],
+                            ])
+                        } else {
+                            u32::from_le_bytes([
+                                data[pre_off],
+                                data[pre_off + 1],
+                                data[pre_off + 2],
+                                data[pre_off + 3],
+                            ]) as u64
+                        }
                     } else {
-                        u32::from_le_bytes([
-                            data[pre_off],
-                            data[pre_off + 1],
-                            data[pre_off + 2],
-                            data[pre_off + 3],
-                        ]) as u64
+                        0
+                    };
+                    if eid > 0 && eid < 100_000_000 {
+                        out.push((eid, pre_off, pos + 4, pos + 4 + rlen, pos + 4 + rlen + 4));
+                        pos += 4 + rlen + 4;
+                        continue;
                     }
-                } else {
-                    0
-                };
-                out.push((eid, pre_off, pos + 4, pos + 4 + rlen, pos + 4 + rlen + 4));
-                pos += 4 + rlen + 4;
-                continue;
+                }
             }
+            pos += 1;
         }
-        pos += 1;
+        if out.len() >= 650_000 {
+            break;
+        }
     }
     out
 }
@@ -1724,14 +1787,76 @@ fn extract_clean_labels(body: &[u8]) -> Vec<String> {
         .collect()
 }
 
+fn is_room_tag(s: &str) -> bool {
+    let t = s.trim();
+    !t.is_empty() && t.chars().count() <= 8 && t.chars().any(|c| c.is_ascii_digit())
+}
+
+fn pick_room_name_and_number(lbls: &[String], eid: u64) -> (String, Option<String>) {
+    if lbls.len() >= 2 && is_room_tag(&lbls[0]) {
+        let cand = lbls[1].trim();
+        let letters = cand
+            .chars()
+            .filter(|c| c.is_ascii_alphabetic() || ('\u{05D0}'..='\u{05EA}').contains(c))
+            .count();
+        if !is_room_tag(cand) || letters >= 2 {
+            return (cand.to_string(), Some(lbls[0].trim().to_string()));
+        }
+    }
+    (
+        lbls.first()
+            .cloned()
+            .unwrap_or_else(|| format!("Room {eid}")),
+        None,
+    )
+}
+
+fn dist_point_to_segment(pt: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len_sq = dx * dx + dy * dy;
+    if len_sq <= 1e-9 {
+        return (pt[0] - a[0]).hypot(pt[1] - a[1]);
+    }
+    let t = (((pt[0] - a[0]) * dx + (pt[1] - a[1]) * dy) / len_sq).clamp(0.0, 1.0);
+    let px = a[0] + t * dx;
+    let py = a[1] + t * dy;
+    (pt[0] - px).hypot(pt[1] - py)
+}
+
 fn extract_level_elevation_ft(body: &[u8], base_off: usize) -> (Option<usize>, f64) {
+    if body.len() >= 400 {
+        let z_off = body.len() - 56;
+        let mut v = read_f64_le(body, z_off);
+        if v.is_finite() && v.abs() <= 50_000.0 {
+            let valid = if v.abs() < 1e-8 {
+                v = 0.0;
+                true
+            } else {
+                let exp = (v.to_bits() >> 52) & 0x7FF;
+                (975..=1042).contains(&exp)
+            };
+            if valid {
+                let n1 = read_f64_le(body, body.len() - 48).abs();
+                let n2 = read_f64_le(body, body.len() - 24).abs();
+                if (0.99..=1.01).contains(&n1) || (0.99..=1.01).contains(&n2) {
+                    return (Some(base_off + z_off), v);
+                }
+            }
+        }
+    }
     let lim = body.len().min(512);
     for o in 0..lim.saturating_sub(8) {
+        if body.len() >= 400 && (160..270).contains(&o) {
+            continue;
+        }
         let v = read_f64_le(body, o);
         let bits = v.to_bits();
         let exp = (bits >> 52) & 0x7FF;
         if (1021..=1032).contains(&exp) && v.is_finite() && (6.0..=300.0).contains(&v.abs()) {
-            let is_clean = (bits & 0xFFF) == 0 || (v * 100.0 - (v * 100.0).round()).abs() < 1e-4;
+            let metric_clean = (v * 0.3048 * 100.0 - (v * 0.3048 * 100.0).round()).abs() < 1e-2;
+            let imperial_clean = (v * 12.0 - (v * 12.0).round()).abs() < 1e-3;
+            let is_clean = (bits & 0xFFF) == 0 || metric_clean || imperial_clean;
             if is_clean {
                 return (Some(base_off + o), v);
             }

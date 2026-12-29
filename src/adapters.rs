@@ -80,6 +80,8 @@ pub struct CanonicalWall {
     pub line_xy: Vec<[f64; 2]>,
     pub thickness_m: f64,
     pub height_m: f64,
+    #[serde(default)]
+    pub base_offset_m: f64,
     pub structural_role: String,
     pub is_external: bool,
     pub locked: bool,
@@ -378,10 +380,18 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
     let mut report_entries = Vec::new();
 
     let mut opaque_partition_count = 0usize;
-    for path in cfbf.stream_paths() {
-        if !path.starts_with("Partitions/") {
-            continue;
-        }
+    let mut seen_idx_by_eid: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut replaced_ids: BTreeMap<String, String> = BTreeMap::new();
+    let mut part_paths: Vec<&str> = cfbf
+        .stream_paths()
+        .into_iter()
+        .filter(|p| p.starts_with("Partitions/"))
+        .collect();
+    part_paths.sort_by_key(|p| {
+        let n = p.rsplit('/').next().and_then(|s| s.parse::<u64>().ok());
+        (n.is_none(), n.unwrap_or(0), *p)
+    });
+    for path in part_paths {
         let Some(bytes) = cfbf.get_stream(path) else {
             continue;
         };
@@ -401,7 +411,40 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             basic_file_info.is_64bit_element_ids,
         ) {
             family_symbols.extend(real_part.family_symbols);
-            elements.extend(real_part.elements);
+            for mut el in real_part.elements {
+                if !el.is_opaque && el.element_id > 10 {
+                    if let Some(&prev_idx) = seen_idx_by_eid.get(&el.element_id) {
+                        let prev = &elements[prev_idx];
+                        let old_id = prev.id.clone();
+                        if old_id != el.id {
+                            replaced_ids.insert(old_id, el.id.clone());
+                        }
+                        let new_generic =
+                            is_generic_element_name(&el.name, el.element_id, &el.kind);
+                        let prev_generic =
+                            is_generic_element_name(&prev.name, prev.element_id, &prev.kind);
+                        if new_generic && !prev_generic {
+                            el.name = prev.name.clone();
+                            el.type_name = prev.type_name.clone().or(el.type_name);
+                            el.family_name = prev.family_name.clone().or(el.family_name);
+                        }
+                        if !el.parameters.contains_key("room_number") {
+                            if let Some(rn) = prev.parameters.get("room_number") {
+                                el.parameters.insert("room_number".into(), rn.clone());
+                            }
+                        }
+                        if !el.parameters.contains_key("is_mamad") {
+                            if let Some(im) = prev.parameters.get("is_mamad") {
+                                el.parameters.insert("is_mamad".into(), im.clone());
+                            }
+                        }
+                        elements[prev_idx] = el;
+                        continue;
+                    }
+                    seen_idx_by_eid.insert(el.element_id, elements.len());
+                }
+                elements.push(el);
+            }
             if real_part.survey_offset_m != [0.0, 0.0, 0.0] {
                 survey_offset_m = real_part.survey_offset_m;
             }
@@ -699,6 +742,33 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         });
     }
 
+    if !replaced_ids.is_empty() {
+        for el in &mut elements {
+            if let Some(sid) = &el.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = replaced_ids.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                el.storey_id = Some(cur);
+            }
+            if let Some(hid) = &el.host_id {
+                let mut cur = hid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = replaced_ids.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                el.host_id = Some(cur);
+            }
+        }
+    }
+
     // Build level lookup (deduplicated within 0.18 m across partitions) and ensure every non-opaque element has cached GRep geometry.
     let mut raw_levels: Vec<(String, String, f64)> = elements
         .iter()
@@ -835,6 +905,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                     line_xy: el.line_xy.clone(),
                     thickness_m: el.thickness_m.unwrap_or(0.20),
                     height_m: el.height_m.unwrap_or(2.80),
+                    base_offset_m: el.elevation_m.unwrap_or(0.0),
                     structural_role: el
                         .structural_role
                         .clone()
@@ -1032,6 +1103,28 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         file_report,
         elements,
     })
+}
+
+fn is_generic_element_name(name: &str, eid: u64, kind: &BimElementKind) -> bool {
+    let t = name.trim();
+    let eid_s = eid.to_string();
+    for p in [
+        "Room ", "Wall ", "Door ", "Window ", "Floor ", "Roof ", "Ceiling ", "Level ", "Stair ",
+        "Railing ", "Fixture ", "Element ",
+    ] {
+        if let Some(rest) = t.strip_prefix(p) {
+            if rest == eid_s || rest.chars().all(|c| c.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    if matches!(kind, BimElementKind::Room) {
+        return t == "Room"
+            || (t.chars().count() <= 8
+                && t.chars().any(|c| c.is_ascii_digit())
+                && !t.contains("ממ"));
+    }
+    false
 }
 
 pub fn polygon_area_abs(pts: &[[f64; 2]]) -> f64 {
