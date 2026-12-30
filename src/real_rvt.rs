@@ -1270,14 +1270,9 @@ fn build_from_s1_headers(
             el.parameters.insert("mark".into(), serde_json::json!(mk));
         }
 
-        let joined_all = lbls.join(" ");
+        let joined_all = normalize_hebrew_bim_text(&lbls.join(" "));
         let low = joined_all.to_ascii_lowercase();
-        let is_mamad = joined_all.contains("ממ\"ד")
-            || joined_all.contains("ממד")
-            || joined_all.contains("מרחב מוגן")
-            || joined_all.contains("4422")
-            || low.contains("mamad")
-            || low.contains("shelter");
+        let is_mamad = is_israeli_shelter_label(&joined_all) || low.contains("4422");
 
         let dx = (x1 - x0).max(0.05);
         let dy = (y1 - y0).max(0.05);
@@ -1420,16 +1415,7 @@ fn build_from_s1_headers(
                 }
                 let is_carpentry_cover = lbls_low.contains("nagarut") || lbls_he.contains("נגרות");
                 let is_blast = !is_carpentry_cover
-                    && (is_mamad
-                        || lbls.iter().any(|s| {
-                            let lo = s.to_ascii_lowercase();
-                            lo.contains("mmd")
-                                || lo.contains("dr_mmd")
-                                || lo.contains("4422")
-                                || s.contains("הדף")
-                                || s.contains("ממד")
-                                || s.contains("ממ\"ד")
-                        }));
+                    && (is_mamad || lbls.iter().any(|s| is_israeli_blast_opening_label(s)));
                 let bbox_w = if matches!(kind, BimElementKind::Door) && tdx > 0.65 && tdy > 0.65 {
                     tdx.min(tdy).clamp(0.45, 2.40)
                 } else {
@@ -2360,9 +2346,7 @@ fn build_from_direct_blocks(
             category_name(cat),
             primary_name.clone(),
         );
-        let is_mamad = primary_name.contains("ממ\"ד")
-            || primary_name.contains("ממד")
-            || primary_name.contains("מרחב מוגן");
+        let is_mamad = is_israeli_shelter_label(&primary_name);
 
         match kind {
             BimElementKind::Level => {
@@ -3527,12 +3511,8 @@ fn parse_opening_width_from_label_m(label: &str) -> Option<f64> {
         }
     }
     let low = label.to_ascii_lowercase();
-    let is_door_or_blast = label.contains("דלת")
-        || low.contains("door")
-        || low.contains("mmd")
-        || label.contains("ממד")
-        || label.contains("ממ\"ד")
-        || label.contains("הדף");
+    let is_door_or_blast =
+        label.contains("דלת") || low.contains("door") || is_israeli_blast_opening_label(label);
     if is_door_or_blast {
         let mut i = 0usize;
         while i < bytes.len() {
@@ -5588,6 +5568,111 @@ fn extract_grid_line_m(
     })
 }
 
+/// Strip invisible BiDi formatting marks and normalize Hebrew double-apostrophe acronyms
+/// (`ממ''ד` -> `ממ"ד`, `קנ''מ` -> `קנ"מ`, `מ''ר` -> `מ"ר`).
+pub fn normalize_hebrew_bim_text(input: &str) -> String {
+    let cleaned: String = input
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect();
+    if !cleaned.contains("''") {
+        return cleaned;
+    }
+    let chars: Vec<char> = cleaned.chars().collect();
+    let mut out = String::with_capacity(cleaned.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if i + 1 < chars.len() && chars[i] == '\'' && chars[i + 1] == '\'' {
+            let prev_heb = i > 0 && ('\u{05D0}'..='\u{05EA}').contains(&chars[i - 1]);
+            let next_heb = i + 2 < chars.len() && ('\u{05D0}'..='\u{05EA}').contains(&chars[i + 2]);
+            if prev_heb || next_heb {
+                out.push('"');
+                i += 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Detect Israeli protected-space room/wall labels across all Hebrew quote styles
+/// (`ממ"ד`, `ממ״ד`, `ממ''ד`, `ממד`, `ממ"ק`, `ממ"מ`, `מקלט`, `מרחב מוגן`).
+/// Excludes shelter foyers (`מבואת ממ"ד` / `מבואת ממ״ד`).
+pub fn is_israeli_shelter_label(raw: &str) -> bool {
+    let s = normalize_hebrew_bim_text(raw);
+    if s.contains("מבואת ממ") || s.contains("מבואה ממ") {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    s.contains("ממ\"ד")
+        || s.contains("ממ״ד")
+        || s.contains("ממד")
+        || s.contains("ממ\"ק")
+        || s.contains("ממ״ק")
+        || s.contains("ממק")
+        || s.contains("ממ\"מ")
+        || s.contains("ממ״מ")
+        || s.contains("מממ")
+        || s.contains("מרחב מוגן")
+        || s.contains("מקלט")
+        || low.contains("mamad")
+        || low.contains("mamak")
+        || low.contains("shelter")
+}
+
+/// Detect Israeli blast-resistant door/window opening labels.
+pub fn is_israeli_blast_opening_label(raw: &str) -> bool {
+    let s = normalize_hebrew_bim_text(raw);
+    let low = s.to_ascii_lowercase();
+    low.contains("mmd")
+        || low.contains("dr_mmd")
+        || low.contains("4422")
+        || s.contains("הדף")
+        || is_israeli_shelter_label(&s)
+}
+
+/// Detect Israeli wet-room labels (`חדר רטוב`, `רחצה`, `מקלחת`, `אמבטיה`, `שירותים`).
+pub fn is_israeli_wet_room_label(raw: &str) -> bool {
+    let s = normalize_hebrew_bim_text(raw);
+    let low = s.to_ascii_lowercase();
+    s.contains("חדר רטוב")
+        || s.contains("רחצה")
+        || s.contains("מקלחת")
+        || s.contains("מקלחון")
+        || s.contains("אמבטיה")
+        || s.contains("שירותים")
+        || low.contains("wet room")
+        || low.contains("bathroom")
+}
+
+fn rtf_cp1255_byte(byte_val: u8) -> char {
+    match byte_val {
+        0x20..=0x7E => byte_val as char,
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0xA4 => '\u{20AA}', // ₪
+        0xAA => '\u{00D7}', // ×
+        0xBA => '\u{00F7}', // ÷
+        0xA0..=0xBF => byte_val as char,
+        0xC0..=0xD6 => char::from_u32(0x05B0 + (byte_val - 0xC0) as u32).unwrap_or(' '),
+        0xD7 => '\u{05F3}', // ׳
+        0xD8 => '\u{05F4}', // ״
+        0xE0..=0xFA => char::from_u32(0x05D0u32 + (byte_val - 0xE0) as u32).unwrap_or(' '),
+        _ => ' ',
+    }
+}
+
 /// Decode RTF (including Windows-1255 Hebrew `\'hh` escapes and `\uN`) or plain UTF-16LE text.
 pub fn extract_rtf_or_utf16_text(body: &[u8]) -> Option<String> {
     if let Some(pos) = body.windows(6).position(|w| w == b"{\\rtf1") {
@@ -5612,6 +5697,7 @@ pub fn extract_rtf_or_utf16_text(body: &[u8]) -> Option<String> {
         let mut i = 0usize;
         let mut depth = 0i32;
         let mut skip_depth: Option<i32> = None;
+        let mut uc_skip: usize = 1;
         while i < src.len() {
             let b = src[i];
             if b == b'{' {
@@ -5646,14 +5732,7 @@ pub fn extract_rtf_or_utf16_text(body: &[u8]) -> Option<String> {
                 if nxt == b'\'' && i + 3 < src.len() {
                     if let Ok(hex) = std::str::from_utf8(&src[i + 2..i + 4]) {
                         if let Ok(byte_val) = u8::from_str_radix(hex, 16) {
-                            let ch = match byte_val {
-                                0xE0..=0xFA => char::from_u32(0x05D0u32 + (byte_val - 0xE0) as u32)
-                                    .unwrap_or(' '),
-                                0xA4 => '\u{20AA}',
-                                0x20..=0x7E => byte_val as char,
-                                _ => ' ',
-                            };
-                            out.push(ch);
+                            out.push(rtf_cp1255_byte(byte_val));
                         }
                     }
                     i += 4;
@@ -5674,7 +5753,14 @@ pub fn extract_rtf_or_utf16_text(body: &[u8]) -> Option<String> {
                 while ne < src.len() && src[ne].is_ascii_digit() {
                     ne += 1;
                 }
-                if word == "u" && ne > ns {
+                if word == "uc" && ne > ns {
+                    if let Ok(n) = std::str::from_utf8(&src[we..ne])
+                        .unwrap_or("1")
+                        .parse::<usize>()
+                    {
+                        uc_skip = n.min(8);
+                    }
+                } else if word == "u" && ne > ns {
                     if let Ok(raw_n) = std::str::from_utf8(&src[we..ne])
                         .unwrap_or("0")
                         .parse::<i32>()
@@ -5688,8 +5774,17 @@ pub fn extract_rtf_or_utf16_text(body: &[u8]) -> Option<String> {
                             out.push(ch);
                         }
                     }
-                    if ne < src.len() && (src[ne] == b'?' || src[ne] == b' ') {
-                        ne += 1;
+                    let mut skipped = 0usize;
+                    while skipped < uc_skip && ne < src.len() {
+                        if src[ne] == b'\\' && ne + 3 < src.len() && src[ne + 1] == b'\'' {
+                            ne += 4;
+                        } else if src[ne] == b' ' {
+                            ne += 1;
+                            break;
+                        } else {
+                            ne += 1;
+                        }
+                        skipped += 1;
                     }
                 } else if matches!(word, "par" | "line") && !out.is_empty() && !out.ends_with('\n')
                 {
@@ -5710,7 +5805,8 @@ pub fn extract_rtf_or_utf16_text(body: &[u8]) -> Option<String> {
             }
             i += 1;
         }
-        let cleaned = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cleaned =
+            normalize_hebrew_bim_text(&out.split_whitespace().collect::<Vec<_>>().join(" "));
         if cleaned
             .chars()
             .any(|c| c.is_alphanumeric() || ('\u{05D0}'..='\u{05EA}').contains(&c))
@@ -6259,4 +6355,30 @@ fn write_bbox_ft(b: &[f64; 6]) -> Vec<u8> {
         out.extend_from_slice(&v.to_le_bytes());
     }
     out
+}
+
+#[cfg(test)]
+mod hebrew_tests {
+    use super::*;
+
+    #[test]
+    fn hebrew_shelter_wet_room_and_rtf_decoding() {
+        assert_eq!(normalize_hebrew_bim_text("\u{200F}ממ''ד\u{200E}"), "ממ\"ד");
+        assert!(is_israeli_shelter_label("ממ״ד"));
+        assert!(is_israeli_shelter_label("ממ''ד"));
+        assert!(is_israeli_shelter_label("ממ\"ק"));
+        assert!(is_israeli_shelter_label("ממ\"מ"));
+        assert!(is_israeli_shelter_label("מקלט"));
+        assert!(is_israeli_shelter_label("מרחב מוגן"));
+        assert!(!is_israeli_shelter_label("מבואת ממ״ד"));
+        assert!(is_israeli_blast_opening_label("דלת הדף ממ״ד"));
+        assert!(is_israeli_wet_room_label("חדר רטוב"));
+        assert!(is_israeli_wet_room_label("מקלחת הורים"));
+
+        // RTF with Windows-1255 escapes for "ממ״ד" (0xEE 0xEE 0xD8 0xE3) and \uc1\u1502?
+        let rtf = br#"{\rtf1\ansi\ansicpg1255 \'ee\'ee\'d8\'e3 \uc1\u1502?}"#;
+        let decoded = extract_rtf_or_utf16_text(rtf).expect("RTF Hebrew decoded");
+        assert!(decoded.contains("ממ״ד"), "got: {decoded}");
+        assert!(decoded.contains('מ'), "got: {decoded}");
+    }
 }

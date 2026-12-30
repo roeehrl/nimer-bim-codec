@@ -564,8 +564,27 @@ pub fn decode_utf16le_or_utf8(raw: &[u8]) -> String {
             .collect();
         String::from_utf16_lossy(&u16s)
     } else {
-        String::from_utf8_lossy(raw).to_string()
+        decode_utf8_or_cp1255(raw)
     }
+}
+
+fn decode_utf8_or_cp1255(raw: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.to_string();
+    }
+    raw.iter()
+        .map(|&b| match b {
+            0x00..=0x7F => b as char,
+            0xA4 => '\u{20AA}',
+            0xAA => '\u{00D7}',
+            0xBA => '\u{00F7}',
+            0xA0..=0xBF => b as char,
+            0xD7 => '\u{05F3}',
+            0xD8 => '\u{05F4}',
+            0xE0..=0xFA => char::from_u32(0x05D0 + (b - 0xE0) as u32).unwrap_or('?'),
+            _ => b as char,
+        })
+        .collect()
 }
 
 fn parse_bool(s: &str) -> bool {
