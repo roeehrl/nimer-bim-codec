@@ -186,6 +186,10 @@ pub struct CanonicalDimensionSegment {
     pub mid_xy: [f64; 2],
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_start_xy: Option<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub witness_end_xy: Option<[f64; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +224,17 @@ pub struct CanonicalTextNote {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalSpotElevation {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub position_xy: [f64; 2],
+    pub elevation_m: f64,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalDocument {
     pub schema_version: String,
     pub source_format: String,
@@ -248,6 +263,8 @@ pub struct CanonicalDocument {
     pub grids: Vec<CanonicalGrid>,
     #[serde(default)]
     pub text_notes: Vec<CanonicalTextNote>,
+    #[serde(default)]
+    pub spot_elevations: Vec<CanonicalSpotElevation>,
     pub opaque_elements: Vec<OpaqueElementRecord>,
     pub plan_projections_2d: Vec<PlanProjection2D>,
     pub file_report: FileReport,
@@ -425,6 +442,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
     let mut dimensions: Vec<CanonicalDimension> = Vec::new();
     let mut grids: Vec<CanonicalGrid> = Vec::new();
     let mut text_notes: Vec<CanonicalTextNote> = Vec::new();
+    let mut spot_elevations: Vec<CanonicalSpotElevation> = Vec::new();
     let mut survey_offset_m = [0.0f64; 3];
     let mut true_north_rad = 0.0f64;
     let mut report_entries = Vec::new();
@@ -493,6 +511,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             dimensions.extend(real_part.dimensions);
             grids.extend(real_part.grids);
             text_notes.extend(real_part.text_notes);
+            spot_elevations.extend(real_part.spot_elevations);
             for mut el in real_part.elements {
                 if !el.is_opaque && el.element_id > 10 {
                     if let Some(&prev_idx) = seen_idx_by_eid.get(&el.element_id) {
@@ -849,6 +868,45 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                 el.host_id = Some(cur);
             }
         }
+        for dim in &mut dimensions {
+            if let Some(sid) = &dim.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = replaced_ids.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                dim.storey_id = Some(cur);
+            }
+        }
+        for tn in &mut text_notes {
+            if let Some(sid) = &tn.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = replaced_ids.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                tn.storey_id = Some(cur);
+            }
+        }
+        for sp in &mut spot_elevations {
+            if let Some(sid) = &sp.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = replaced_ids.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                sp.storey_id = Some(cur);
+            }
+        }
     }
 
     // Build level lookup (deduplicated within 0.18 m across partitions) and ensure every non-opaque element has cached GRep geometry.
@@ -916,6 +974,19 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                 tn.storey_id = Some(cur);
             }
         }
+        for sp in &mut spot_elevations {
+            if let Some(sid) = &sp.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = level_remap.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                sp.storey_id = Some(cur);
+            }
+        }
     }
 
     let level_z: BTreeMap<String, f64> = level_list
@@ -946,6 +1017,26 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                 }
             }
         }
+    }
+    let remap_ann_sid = |sid_opt: &mut Option<String>| {
+        if let Some(sid) = sid_opt.as_deref() {
+            if !level_z.contains_key(sid) {
+                if let Some(eid) = sid.rsplit('-').next().and_then(|s| s.parse::<u64>().ok()) {
+                    if let Some(canon_sid) = level_id_by_eid.get(&eid) {
+                        *sid_opt = Some(canon_sid.clone());
+                    }
+                }
+            }
+        }
+    };
+    for dim in &mut dimensions {
+        remap_ann_sid(&mut dim.storey_id);
+    }
+    for tn in &mut text_notes {
+        remap_ann_sid(&mut tn.storey_id);
+    }
+    for sp in &mut spot_elevations {
+        remap_ann_sid(&mut sp.storey_id);
     }
 
     let mut storeys = Vec::with_capacity(level_list.len());
@@ -1264,7 +1355,8 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
     }
 
     // Deduplicate identical dimension chains across duplicate plan views of the same storey.
-    let mut seen_dim_keys: std::collections::BTreeSet<(String, i64, i64, i64, i64, usize, i64)> =
+    type DimDedupKey = (String, i64, i64, i64, i64, i64, usize, i64);
+    let mut seen_dim_keys: std::collections::BTreeSet<DimDedupKey> =
         std::collections::BTreeSet::new();
     dimensions.retain(|dim| {
         if dim.segments.is_empty() {
@@ -1279,8 +1371,10 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         } else {
             (q(last[0]), q(last[1]), q(first[0]), q(first[1]))
         };
+        let perp_q =
+            q(dim.line_anchor_xy[0] * (-dim.dir_xy[1]) + dim.line_anchor_xy[1] * dim.dir_xy[0]);
         let total_q = q(dim.segments.iter().map(|s| s.value_m).sum());
-        seen_dim_keys.insert((sid, ax, ay, bx, by, dim.segments.len(), total_q))
+        seen_dim_keys.insert((sid, ax, ay, bx, by, perp_q, dim.segments.len(), total_q))
     });
 
     // Deduplicate nearly identical grids (same name and rounded endpoints).
@@ -1309,49 +1403,14 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         ))
     });
 
-    // Deduplicate identical dimension chains across duplicate plan views of the same storey.
-    let mut seen_dim_keys: std::collections::BTreeSet<(String, i64, i64, i64, i64, usize, i64)> =
+    let mut seen_spot_keys: std::collections::BTreeSet<(String, i64, i64, i64)> =
         std::collections::BTreeSet::new();
-    dimensions.retain(|dim| {
-        if dim.segments.is_empty() {
-            return false;
-        }
-        let sid = dim.storey_id.clone().unwrap_or_default();
-        let first = dim.segments[0].start_xy;
-        let last = dim.segments[dim.segments.len() - 1].end_xy;
-        let q = |v: f64| (v * 20.0).round() as i64;
-        let (ax, ay, bx, by) = if (q(first[0]), q(first[1])) <= (q(last[0]), q(last[1])) {
-            (q(first[0]), q(first[1]), q(last[0]), q(last[1]))
-        } else {
-            (q(last[0]), q(last[1]), q(first[0]), q(first[1]))
-        };
-        let total_q = q(dim.segments.iter().map(|s| s.value_m).sum());
-        seen_dim_keys.insert((sid, ax, ay, bx, by, dim.segments.len(), total_q))
-    });
-
-    // Deduplicate nearly identical grids (same name and rounded endpoints).
-    let mut seen_grid_keys: std::collections::BTreeSet<(String, i64, i64, i64, i64)> =
-        std::collections::BTreeSet::new();
-    grids.retain(|g| {
-        let q = |v: f64| (v * 10.0).round() as i64;
-        seen_grid_keys.insert((
-            g.name.clone(),
-            q(g.start_xy[0]),
-            q(g.start_xy[1]),
-            q(g.end_xy[0]),
-            q(g.end_xy[1]),
-        ))
-    });
-
-    let mut seen_note_keys: std::collections::BTreeSet<(String, i64, i64, String)> =
-        std::collections::BTreeSet::new();
-    text_notes.retain(|tn| {
-        let q = |v: f64| (v * 10.0).round() as i64;
-        seen_note_keys.insert((
-            tn.storey_id.clone().unwrap_or_default(),
-            q(tn.position_xy[0]),
-            q(tn.position_xy[1]),
-            tn.text.clone(),
+    spot_elevations.retain(|sp| {
+        seen_spot_keys.insert((
+            sp.storey_id.clone().unwrap_or_default(),
+            (sp.position_xy[0] * 2.0).round() as i64,
+            (sp.position_xy[1] * 2.0).round() as i64,
+            (sp.elevation_m * 100.0).round() as i64,
         ))
     });
 
@@ -1399,6 +1458,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         dimensions,
         grids,
         text_notes,
+        spot_elevations,
         opaque_elements,
         plan_projections_2d,
         file_report,

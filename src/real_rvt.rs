@@ -13,7 +13,8 @@
 //!   streams remain bit-for-bit identical.
 
 use crate::adapters::{
-    CanonicalDimension, CanonicalDimensionSegment, CanonicalGrid, CanonicalTextNote,
+    CanonicalDimension, CanonicalDimensionSegment, CanonicalGrid, CanonicalSpotElevation,
+    CanonicalTextNote,
 };
 use crate::db::{
     classify_fixture_kind, ft_to_m, m_to_ft, BimElement, BimElementKind, CompoundLayer,
@@ -24,7 +25,7 @@ use crate::grep::{build_wall_grep, extrude_polygon_prism, GRepGeometry};
 use crate::paging::{
     decode_multi_member_deflate, reencode_multi_member_deflate, PagedDeflateStream,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Bounded per-partition inflation cap (768 MiB) so large multi-discipline containers stay safe.
 pub const MAX_PART_INFLATE: usize = 768 * 1024 * 1024;
@@ -201,6 +202,7 @@ pub struct DecodedRealPartition {
     pub dimensions: Vec<CanonicalDimension>,
     pub grids: Vec<CanonicalGrid>,
     pub text_notes: Vec<CanonicalTextNote>,
+    pub spot_elevations: Vec<CanonicalSpotElevation>,
     pub opaque_record_count: usize,
     pub spans: BTreeMap<String, RealRecordSpan>,
 }
@@ -414,8 +416,13 @@ pub fn prescan_real_partition_labels(
     }
     let (headers, s2_ranges) = scan_section1_headers(data, is_64bit, valid_eids);
     let has_s1_headers = headers.len() >= 4;
+    let s1_eids: Option<HashSet<u64>> = if has_s1_headers {
+        Some(headers.iter().map(|h| h.eid).collect())
+    } else {
+        None
+    };
     let blocks = if has_s1_headers {
-        walk_framed_blocks_in_ranges(data, &s2_ranges, is_64bit)
+        walk_framed_blocks_in_ranges(data, &s2_ranges, is_64bit, s1_eids.as_ref())
     } else {
         walk_framed_blocks(data, 0, is_64bit)
     };
@@ -466,7 +473,7 @@ pub fn prescan_real_partition_labels(
             && (h.cat == -1 || h.cat == CAT_MATERIALS || is_known_category(h.cat))
             && !matches!(
                 h.cat,
-                CAT_DIMENSIONS | CAT_TEXT_NOTES | CAT_VIEWS | CAT_GRIDS
+                CAT_DIMENSIONS | CAT_TEXT_NOTES | CAT_SPOT_ELEVATIONS | CAT_VIEWS | CAT_GRIDS
             )
         {
             if let Some(&(bs, be)) = blocks_by_eid.get(&h.eid) {
@@ -560,8 +567,13 @@ pub fn decode_real_partition_with_graph(
     let has_s1_headers = headers.len() >= 4;
 
     // 2. Walk self-framed `[eid][hash][rlen][body][rlen]` blocks across all Section 2 ranges.
+    let s1_eids: Option<HashSet<u64>> = if has_s1_headers {
+        Some(headers.iter().map(|h| h.eid).collect())
+    } else {
+        None
+    };
     let blocks = if has_s1_headers {
-        walk_framed_blocks_in_ranges(data, &s2_ranges, is_64bit)
+        walk_framed_blocks_in_ranges(data, &s2_ranges, is_64bit, s1_eids.as_ref())
     } else {
         walk_framed_blocks(data, 0, is_64bit)
     };
@@ -647,7 +659,7 @@ fn build_from_s1_headers(
             && (h.cat == -1 || h.cat == CAT_MATERIALS || is_known_category(h.cat))
             && !matches!(
                 h.cat,
-                CAT_DIMENSIONS | CAT_TEXT_NOTES | CAT_VIEWS | CAT_GRIDS
+                CAT_DIMENSIONS | CAT_TEXT_NOTES | CAT_SPOT_ELEVATIONS | CAT_VIEWS | CAT_GRIDS
             )
         {
             if let Some(&(_, bs, be, _)) = blocks_by_eid.get(&h.eid) {
@@ -698,7 +710,7 @@ fn build_from_s1_headers(
         if matches!(h.cat, CAT_LEVELS | CAT_ROOMS | CAT_GRIDS) {
             local_datum_eids.insert(h.eid);
         }
-        if matches!(h.cat, CAT_DIMENSIONS | CAT_TEXT_NOTES) {
+        if matches!(h.cat, CAT_DIMENSIONS | CAT_TEXT_NOTES | CAT_SPOT_ELEVATIONS) {
             annotation_headers.push(h);
             continue;
         }
@@ -2191,6 +2203,7 @@ fn build_from_s1_headers(
     let mut dimensions: Vec<CanonicalDimension> = Vec::new();
     let mut grids: Vec<CanonicalGrid> = Vec::new();
     let mut text_notes: Vec<CanonicalTextNote> = Vec::new();
+    let mut spot_elevations: Vec<CanonicalSpotElevation> = Vec::new();
 
     for ah in annotation_headers {
         let Some(&(_, bs, be, _)) = blocks_by_eid.get(&ah.eid) else {
@@ -2200,8 +2213,9 @@ fn build_from_s1_headers(
         let vname = [ah.owner_view_id, ah.owner_view_alt_id]
             .into_iter()
             .filter(|&vid| vid > 0)
-            .find_map(|vid| {
-                let u = vid as u64;
+            .map(|vid| vid as u64)
+            .chain(ah.refs.iter().copied())
+            .find_map(|u| {
                 local_views_by_eid
                     .get(&u)
                     .or_else(|| global_graph.and_then(|g| g.views_by_eid.get(&u)))
@@ -2263,6 +2277,26 @@ fn build_from_s1_headers(
                     text_notes.push(tn);
                 }
             }
+            CAT_SPOT_ELEVATIONS => {
+                if let Some(v) = vname.as_deref() {
+                    if is_non_plan_view_name(v) {
+                        continue;
+                    }
+                }
+                if let Some(sp) = extract_spot_elevation_m(
+                    ah.eid,
+                    partition_id,
+                    s2,
+                    ox,
+                    oy,
+                    median_xy,
+                    vname.as_deref(),
+                    &storey_elevs,
+                    &storey_names_by_id,
+                ) {
+                    spot_elevations.push(sp);
+                }
+            }
             _ => {}
         }
     }
@@ -2276,6 +2310,7 @@ fn build_from_s1_headers(
         dimensions,
         grids,
         text_notes,
+        spot_elevations,
         opaque_record_count: opaque_count,
         spans,
     })
@@ -2402,6 +2437,7 @@ fn build_from_direct_blocks(
         dimensions: Vec::new(),
         grids: Vec::new(),
         text_notes: Vec::new(),
+        spot_elevations: Vec::new(),
         opaque_record_count: opaque_count,
         spans,
     })
@@ -3673,7 +3709,58 @@ fn walk_framed_blocks(
     start_pos: usize,
     is_64bit: bool,
 ) -> Vec<(u64, usize, usize, usize, usize)> {
-    walk_framed_blocks_in_ranges(data, &[(start_pos, data.len())], is_64bit)
+    walk_framed_blocks_in_ranges(data, &[(start_pos, data.len())], is_64bit, None)
+}
+
+fn read_framed_eid(data: &[u8], pre_off: usize, is_64bit: bool) -> u64 {
+    if is_64bit {
+        u64::from_le_bytes([
+            data[pre_off],
+            data[pre_off + 1],
+            data[pre_off + 2],
+            data[pre_off + 3],
+            data[pre_off + 4],
+            data[pre_off + 5],
+            data[pre_off + 6],
+            data[pre_off + 7],
+        ])
+    } else {
+        u32::from_le_bytes([
+            data[pre_off],
+            data[pre_off + 1],
+            data[pre_off + 2],
+            data[pre_off + 3],
+        ]) as u64
+    }
+}
+
+fn has_next_framed_block_at(data: &[u8], next_pre: usize, limit: usize, is_64bit: bool) -> bool {
+    let id_sz = if is_64bit { 8 } else { 4 };
+    let len_off = next_pre + id_sz + 4;
+    if len_off + 4 > limit {
+        return false;
+    }
+    let next_eid = read_framed_eid(data, next_pre, is_64bit);
+    if next_eid == 0 || next_eid >= 100_000_000 {
+        return false;
+    }
+    let next_rlen = u32::from_le_bytes([
+        data[len_off],
+        data[len_off + 1],
+        data[len_off + 2],
+        data[len_off + 3],
+    ]) as usize;
+    if !(12..=64_000_000).contains(&next_rlen) || len_off + 4 + next_rlen + 4 > limit {
+        return false;
+    }
+    let tail_off = len_off + 4 + next_rlen;
+    u32::from_le_bytes([
+        data[tail_off],
+        data[tail_off + 1],
+        data[tail_off + 2],
+        data[tail_off + 3],
+    ]) as usize
+        == next_rlen
 }
 
 /// Walk self-framed `[eid][hash][rlen][body][rlen]` blocks across multiple byte ranges.
@@ -3681,16 +3768,19 @@ fn walk_framed_blocks_in_ranges(
     data: &[u8],
     ranges: &[(usize, usize)],
     is_64bit: bool,
+    known_eids: Option<&HashSet<u64>>,
 ) -> Vec<(u64, usize, usize, usize, usize)> {
     let mut out = Vec::new();
     let id_sz = if is_64bit { 8 } else { 4 };
+    let max_blocks = 1_200_000usize;
     for &(range_start, range_end) in ranges {
         let mut pos = range_start.min(data.len());
         let n = range_end.min(data.len());
-        while pos + 12 <= n && out.len() < 650_000 {
+        let mut synced = false;
+        while pos + 12 <= n && out.len() < max_blocks {
             let rlen = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
                 as usize;
-            if (12..=512_000).contains(&rlen) && pos + 4 + rlen + 4 <= n {
+            if (12..=64_000_000).contains(&rlen) && pos + 4 + rlen + 4 <= n && pos >= id_sz + 4 {
                 let tail = u32::from_le_bytes([
                     data[pos + 4 + rlen],
                     data[pos + 4 + rlen + 1],
@@ -3698,40 +3788,34 @@ fn walk_framed_blocks_in_ranges(
                     data[pos + 4 + rlen + 3],
                 ]) as usize;
                 if tail == rlen {
-                    let pre_off = pos.saturating_sub(id_sz + 4);
-                    let eid = if pos >= id_sz + 4 {
-                        if is_64bit {
-                            u64::from_le_bytes([
-                                data[pre_off],
-                                data[pre_off + 1],
-                                data[pre_off + 2],
-                                data[pre_off + 3],
-                                data[pre_off + 4],
-                                data[pre_off + 5],
-                                data[pre_off + 6],
-                                data[pre_off + 7],
-                            ])
-                        } else {
-                            u32::from_le_bytes([
-                                data[pre_off],
-                                data[pre_off + 1],
-                                data[pre_off + 2],
-                                data[pre_off + 3],
-                            ]) as u64
-                        }
-                    } else {
-                        0
-                    };
+                    let pre_off = pos - (id_sz + 4);
+                    let eid = read_framed_eid(data, pre_off, is_64bit);
                     if eid > 0 && eid < 100_000_000 {
-                        out.push((eid, pre_off, pos + 4, pos + 4 + rlen, pos + 4 + rlen + 4));
-                        pos += 4 + rlen + 4;
-                        continue;
+                        let end = pos + 4 + rlen + 4;
+                        let next_ok = has_next_framed_block_at(data, end, n, is_64bit);
+                        let eid_known = known_eids.is_none_or(|s| s.contains(&eid));
+                        let at_range_end = end + id_sz + 12 > n;
+                        let accepted = if synced {
+                            eid_known || at_range_end || next_ok
+                        } else {
+                            match known_eids {
+                                Some(_) => eid_known && (next_ok || at_range_end),
+                                None => next_ok || at_range_end,
+                            }
+                        };
+                        if accepted {
+                            out.push((eid, pre_off, pos + 4, pos + 4 + rlen, end));
+                            pos = if next_ok { end + id_sz + 4 } else { end };
+                            synced = next_ok;
+                            continue;
+                        }
                     }
                 }
             }
+            synced = false;
             pos += 1;
         }
-        if out.len() >= 650_000 {
+        if out.len() >= max_blocks {
             break;
         }
     }
@@ -4173,7 +4257,7 @@ fn extract_wall_brep_axis_and_thickness_m(
 ) -> Option<([f64; 2], [f64; 2], f64)> {
     let tail_start = s2_body
         .len()
-        .saturating_sub(40_960)
+        .saturating_sub(131_072)
         .max(128.min(s2_body.len()));
     if s2_body.len() < tail_start + 72 {
         return None;
@@ -4199,22 +4283,35 @@ fn extract_wall_brep_axis_and_thickness_m(
         let vx = read_f64_le(s2_body, o + 48);
         let vy = read_f64_le(s2_body, o + 56);
         let vz = read_f64_le(s2_body, o + 64);
-        if px.is_finite()
-            && py.is_finite()
-            && pz.is_finite()
-            && ux.abs() < 0.02
-            && uy.abs() < 0.02
-            && (uz.abs() - 1.0).abs() < 1e-3
-            && vz.abs() < 0.02
-            && ((vx * vx + vy * vy) - 1.0).abs() < 1e-3
-        {
+        let horiz_tangent = if px.is_finite() && py.is_finite() && pz.is_finite() {
+            if ux.abs() < 0.02
+                && uy.abs() < 0.02
+                && (uz.abs() - 1.0).abs() < 1e-3
+                && vz.abs() < 0.02
+                && ((vx * vx + vy * vy) - 1.0).abs() < 1e-3
+            {
+                Some((vx, vy))
+            } else if vx.abs() < 0.02
+                && vy.abs() < 0.02
+                && (vz.abs() - 1.0).abs() < 1e-3
+                && uz.abs() < 0.02
+                && ((ux * ux + uy * uy) - 1.0).abs() < 1e-3
+            {
+                Some((ux, uy))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((hx, hy)) = horiz_tangent {
             let xm = ft_to_m(px) - ox;
             let ym = ft_to_m(py) - oy;
             if xm >= x0 - 0.45 && xm <= x1 + 0.45 && ym >= y0 - 0.45 && ym <= y1 + 0.45 {
-                let (tx, ty) = if vx < -1e-4 || (vx.abs() <= 1e-4 && vy < 0.0) {
-                    (-vx, -vy)
+                let (tx, ty) = if hx < -1e-4 || (hx.abs() <= 1e-4 && hy < 0.0) {
+                    (-hx, -hy)
                 } else {
-                    (vx, vy)
+                    (hx, hy)
                 };
                 faces.push(([xm, ym], [tx, ty]));
                 o += 72;
@@ -5194,8 +5291,9 @@ fn extract_dimension_chain_m(
             max_z = max_z.max(zm);
             pts.push([xm_raw - ox, ym_raw - oy, zm]);
         }
-        // Keep horizontal plan dimensions only (all witness Z within 5 cm).
-        if max_z - min_z > 0.05 {
+        // Keep horizontal plan dimensions (allow window-sill witness spread on named plan views).
+        let max_z_spread = if view_name.is_some() { 2.80 } else { 0.15 };
+        if max_z - min_z > max_z_spread {
             return None;
         }
         Some((off + 4 + cnt * 24, pts))
@@ -5214,7 +5312,9 @@ fn extract_dimension_chain_m(
         None
     })?;
 
-    let z_plane = pts.iter().map(|p| p[2]).sum::<f64>() / (pts.len() as f64);
+    let mut zs_sorted: Vec<f64> = pts.iter().map(|p| p[2]).collect();
+    zs_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let z_plane = zs_sorted[zs_sorted.len() / 2];
     let mut xs: Vec<f64> = pts.iter().map(|p| p[0]).collect();
     let mut ys: Vec<f64> = pts.iter().map(|p| p[1]).collect();
     xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
@@ -5225,13 +5325,22 @@ fn extract_dimension_chain_m(
     let max_y = ys[ys.len() - 1];
     let span_x = max_x - min_x;
     let span_y = max_y - min_y;
-    // Locate dimension-line segment midpoints shortly after the witness array to obtain exact
-    // line direction `dir_xy` and perpendicular offset `line_anchor_xy` even when witnesses sit
-    // on staggered wall faces.
+    // Locate dimension-line segment midpoints immediately after the witness array
+    // (first point at pts_end + ~28 B, subsequent points at ~148-150 B stride). Stop as soon as
+    // stride exceeds 190 B or a candidate leaves the collinear line (> 3 cm perpendicular).
     let mut anchor_pts: Vec<[f64; 2]> = Vec::new();
-    let scan_end = (pts_end + 280).min(s2.len().saturating_sub(24));
+    let mut last_anchor_off: Option<usize> = None;
+    let first_scan_end = (pts_end + 120).min(s2.len().saturating_sub(24));
+    let full_scan_end = (pts_end + pts.len() * 180 + 120).min(s2.len().saturating_sub(24));
     let mut ao = pts_end;
-    while ao <= scan_end && anchor_pts.len() < 6 {
+    while ao <= full_scan_end && anchor_pts.len() < pts.len().saturating_sub(1).max(1) {
+        if let Some(prev_ao) = last_anchor_off {
+            if ao > prev_ao + 190 {
+                break;
+            }
+        } else if ao > first_scan_end {
+            break;
+        }
         let ax = read_f64_le(s2, ao);
         let ay = read_f64_le(s2, ao + 8);
         let az = read_f64_le(s2, ao + 16);
@@ -5239,21 +5348,39 @@ fn extract_dimension_chain_m(
             let amx = ft_to_m(ax) - ox;
             let amy = ft_to_m(ay) - oy;
             let amz = ft_to_m(az);
-            if (amz - z_plane).abs() <= 0.06
+            if (amz - z_plane).abs() <= 0.15
                 && (amx.abs() > 1e-4 || amy.abs() > 1e-4)
                 && amx >= min_x - 25.0
                 && amx <= max_x + 25.0
                 && amy >= min_y - 25.0
                 && amy <= max_y + 25.0
             {
-                if anchor_pts
-                    .iter()
-                    .all(|p| (p[0] - amx).hypot(p[1] - amy) >= 0.04)
+                let on_line = if anchor_pts.len() >= 2 {
+                    let p0 = anchor_pts[0];
+                    let p1 = anchor_pts[anchor_pts.len() - 1];
+                    let lx = p1[0] - p0[0];
+                    let ly = p1[1] - p0[1];
+                    let ll = lx.hypot(ly);
+                    if ll >= 0.04 {
+                        ((amx - p0[0]) * (-ly) + (amy - p0[1]) * lx).abs() / ll <= 0.03
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                };
+                if on_line
+                    && anchor_pts
+                        .iter()
+                        .all(|p| (p[0] - amx).hypot(p[1] - amy) >= 0.04)
                 {
                     anchor_pts.push([amx, amy]);
+                    last_anchor_off = Some(ao);
+                    ao += 120;
+                    continue;
+                } else if !on_line {
+                    break;
                 }
-                ao += 24;
-                continue;
             }
         }
         ao += 1;
@@ -5266,10 +5393,12 @@ fn extract_dimension_chain_m(
     let dx_end = pts[pts.len() - 1][0] - pts[0][0];
     let dy_end = pts[pts.len() - 1][1] - pts[0][1];
     let end_len = dx_end.hypot(dy_end);
+    // Snap only near-exact orthogonal lines (< 0.23 deg) so genuinely angled facades (~1.4 deg)
+    // stay aligned with their walls instead of drifting across long spans.
     let snap_dir = |dx: f64, dy: f64, len: f64| -> [f64; 2] {
-        if (dy / len).abs() < 0.05 {
+        if (dy / len).abs() < 0.004 {
             [if dx >= 0.0 { 1.0 } else { -1.0 }, 0.0]
-        } else if (dx / len).abs() < 0.05 {
+        } else if (dx / len).abs() < 0.004 {
             [0.0, if dy >= 0.0 { 1.0 } else { -1.0 }]
         } else {
             [dx / len, dy / len]
@@ -5350,6 +5479,8 @@ fn extract_dimension_chain_m(
             end_xy: p1,
             mid_xy: [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5],
             text_override: None,
+            witness_start_xy: Some(w[0].1),
+            witness_end_xy: Some(w[1].1),
         });
     }
 
@@ -5660,6 +5791,88 @@ fn extract_text_note_m(
         storey_id,
         position_xy: pos_xy,
         text,
+        view_name: view_name.map(|s| s.to_string()),
+    })
+}
+
+/// Extract plan spot elevation annotations from `CAT_SPOT_ELEVATIONS` (`-2_000_262`).
+/// Verified layout stores consecutive `<3d>` points in feet near offset `111`.
+#[allow(clippy::too_many_arguments)]
+fn extract_spot_elevation_m(
+    eid: u64,
+    partition_id: u32,
+    s2: &[u8],
+    ox: f64,
+    oy: f64,
+    median_xy: Option<(f64, f64)>,
+    view_name: Option<&str>,
+    storey_elevs: &[(String, f64)],
+    storey_names_by_id: &BTreeMap<String, String>,
+) -> Option<CanonicalSpotElevation> {
+    if s2.len() < 159 {
+        return None;
+    }
+    let away_from_origin = median_xy.is_some_and(|(mx, my)| mx.hypot(my) > 8.0);
+    let ok_val = |v: f64| -> bool {
+        if !v.is_finite() || v.abs() > 50_000.0 {
+            return false;
+        }
+        if v.abs() < 1e-8 {
+            return true;
+        }
+        let exp = (v.to_bits() >> 52) & 0x7FF;
+        (975..=1042).contains(&exp)
+    };
+    let try_off = |off: usize| -> Option<([f64; 2], f64)> {
+        if off + 48 > s2.len() {
+            return None;
+        }
+        let x0 = read_f64_le(s2, off);
+        let y0 = read_f64_le(s2, off + 8);
+        let z0 = read_f64_le(s2, off + 16);
+        let x1 = read_f64_le(s2, off + 24);
+        let y1 = read_f64_le(s2, off + 32);
+        let z1 = read_f64_le(s2, off + 40);
+        if !(ok_val(x0) && ok_val(y0) && ok_val(z0) && ok_val(x1) && ok_val(y1) && ok_val(z1)) {
+            return None;
+        }
+        if away_from_origin && (x0.abs() <= 1e-4 || y0.abs() <= 1e-4) {
+            return None;
+        }
+        let xm0 = ft_to_m(x0);
+        let ym0 = ft_to_m(y0);
+        let zm0 = ft_to_m(z0);
+        let xm1 = ft_to_m(x1);
+        let ym1 = ft_to_m(y1);
+        let zm1 = ft_to_m(z1);
+        if !(-20.0..=150.0).contains(&zm0)
+            || (zm0 - zm1).abs() > 0.03
+            || (xm0 - xm1).hypot(ym0 - ym1) > 15.0
+        {
+            return None;
+        }
+        if median_xy.is_some_and(|(mx, my)| (xm0 - mx).hypot(ym0 - my) > 500.0) {
+            return None;
+        }
+        Some(([xm0 - ox, ym0 - oy], (zm0 * 100.0).round() / 100.0))
+    };
+    let (pos_xy, elev_m) = try_off(111).or_else(|| {
+        let lim = 180usize.min(s2.len().saturating_sub(48));
+        (64..=lim).filter(|&o| o != 111).find_map(try_off)
+    })?;
+    let storey_id =
+        resolve_annotation_storey(view_name, Some(elev_m), storey_elevs, storey_names_by_id)?;
+    let label = if elev_m.abs() < 0.005 {
+        "±0.00".into()
+    } else {
+        format!("{elev_m:+.2}")
+    };
+    Some(CanonicalSpotElevation {
+        id: format!("spot-{partition_id}-{eid}"),
+        storey_id: Some(storey_id),
+        position_xy: pos_xy,
+        elevation_m: elev_m,
+        label,
         view_name: view_name.map(|s| s.to_string()),
     })
 }

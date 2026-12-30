@@ -511,6 +511,8 @@ pub fn classify_fixture_kind(family_name: &str, type_name: &str, category: &str)
         Some("refrigerator".into())
     } else if s.contains("cabinet") || s.contains("wardrobe") || he.contains("ארון") {
         Some("cabinet".into())
+    } else if s.contains("ladder") || he.contains("סולם") {
+        Some("ladder".into())
     } else {
         None
     }

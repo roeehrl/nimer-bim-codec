@@ -1305,3 +1305,220 @@ fn move_xy_patches_both_section1_and_section2_bboxes_in_sync() {
     assert!((pos[0] - 13.45).abs() < 0.05, "unexpected x={}", pos[0]);
     assert!((pos[1] - 19.60).abs() < 0.05, "unexpected y={}", pos[1]);
 }
+
+#[test]
+fn strict_first_deflate_ignores_false_magic_in_inter_member_trailer() {
+    let payload_a = vec![b'A'; 4096];
+    let payload_b = vec![b'B'; 4096];
+    // Trailer contains a fake 1F 8B 08 00 header followed by bytes that are not a complete member.
+    let mut stream = gzip_member_with_custom_trailer(
+        &payload_a,
+        &[0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0, 0, 0xED, 0xC1, 0x01],
+    );
+    stream.extend_from_slice(&gzip_member_with_custom_trailer(
+        &payload_b,
+        &[0x11, 0x22, 0x33, 0x44],
+    ));
+
+    let dec = decode_multi_member_deflate(&stream, 4 * 1024 * 1024).expect("strict decode ok");
+    assert_eq!(dec.inflated.len(), 8192);
+    assert_eq!(dec.members.len(), 2);
+    assert!(dec.members.iter().all(|m| m.complete_eof));
+    let repacked = reencode_multi_member_deflate(&dec, &stream, &[(0, 4, b"XXXX".to_vec())])
+        .expect("reencode ok");
+    let redec = decode_multi_member_deflate(&repacked, 4 * 1024 * 1024).expect("re-read ok");
+    assert_eq!(&redec.inflated[0..4], b"XXXX");
+    assert_eq!(&redec.inflated[4096..4100], b"BBBB");
+}
+
+#[test]
+fn reverse_drawn_angled_wall_brep_recovers_exact_thickness_and_angle() {
+    use nimer_bim_codec::real_rvt::{decode_real_partition, CAT_LEVELS, CAT_WALLS};
+    const FT_PER_M: f64 = 1.0 / 0.3048;
+    let angle = 1.4f64.to_radians();
+    let (tx, ty) = (angle.sin(), angle.cos());
+    let (nx, ny) = (-ty, tx);
+
+    let mut s1 = Vec::new();
+    let mut s2 = Vec::new();
+    let build_hdr = |eid: u64, cat: i32, refs: &[u64], bb: Option<[f64; 6]>| -> Vec<u8> {
+        let mut h = build_s1_header_64(eid, cat, -1, refs, bb);
+        h[12 + 38..12 + 46].copy_from_slice(&(-1i64).to_le_bytes());
+        h
+    };
+    s1.extend_from_slice(&build_hdr(501, CAT_LEVELS, &[], None));
+    let mut lvl_body = vec![0u8; 460];
+    let len_l = lvl_body.len();
+    lvl_body[len_l - 56..len_l - 48].copy_from_slice(&0.0f64.to_le_bytes());
+    lvl_body[len_l - 24..len_l - 16].copy_from_slice(&1.0f64.to_le_bytes());
+    let u = utf16le_prefixed("Floor 1");
+    lvl_body[16..16 + u.len()].copy_from_slice(&u);
+    s2.extend_from_slice(&build_s2_block_64(501, &lvl_body));
+
+    // Place wall + 2 dummies far from origin so S1 header count >= 4
+    let cx = 12.0f64;
+    let cy = 20.0f64;
+    let len = 10.0f64;
+    let thick = 0.25f64;
+    let p_a = [cx - tx * len * 0.5, cy - ty * len * 0.5];
+    let p_b = [cx + tx * len * 0.5, cy + ty * len * 0.5];
+    let min_x = (p_a[0].min(p_b[0]) - 0.25).min(p_a[0] + nx * 0.13);
+    let max_x = (p_a[0].max(p_b[0]) + 0.25).max(p_b[0] - nx * 0.13);
+    let min_y = p_a[1].min(p_b[1]) - 0.05;
+    let max_y = p_a[1].max(p_b[1]) + 0.05;
+    s1.extend_from_slice(&build_hdr(
+        560,
+        CAT_WALLS,
+        &[501],
+        Some([min_x, min_y, 0.0, max_x, max_y, 3.0]),
+    ));
+    s1.extend_from_slice(&build_hdr(
+        561,
+        CAT_WALLS,
+        &[501],
+        Some([20.0, 20.0, 0.0, 24.0, 20.2, 3.0]),
+    ));
+    s1.extend_from_slice(&build_hdr(
+        562,
+        CAT_WALLS,
+        &[501],
+        Some([20.0, 24.0, 0.0, 24.0, 24.2, 3.0]),
+    ));
+
+    // Swapped basis: u = horizontal tangent, v = vertical (0, 0, 1).
+    let mut wbody = vec![0u8; 400];
+    let wname = utf16le_prefixed("W_Angled");
+    wbody[8..8 + wname.len()].copy_from_slice(&wname);
+    let write_face = |buf: &mut [u8], off: usize, px: f64, py: f64| {
+        let vals = [
+            px * FT_PER_M,
+            py * FT_PER_M,
+            0.0,
+            tx,
+            ty,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            buf[off + i * 8..off + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+    };
+    write_face(
+        &mut wbody,
+        140,
+        p_a[0] + nx * thick * 0.5,
+        p_a[1] + ny * thick * 0.5,
+    );
+    write_face(
+        &mut wbody,
+        212,
+        p_b[0] - nx * thick * 0.5,
+        p_b[1] - ny * thick * 0.5,
+    );
+    s2.extend_from_slice(&build_s2_block_64(560, &wbody));
+    s2.extend_from_slice(&build_s2_block_64(561, &utf16le_prefixed("W2")));
+    s2.extend_from_slice(&build_s2_block_64(562, &utf16le_prefixed("W2")));
+
+    let mut payload = s1;
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&s2);
+    let stream = gzip_member_with_custom_trailer(&payload, &[0x99, 0x88, 0x77, 0x66]);
+    let dec = decode_real_partition(&stream, "Partitions/0", 2026, true).expect("decode ok");
+    let wall = dec.elements.iter().find(|e| e.element_id == 560).unwrap();
+    assert!(
+        (wall.thickness_m.unwrap_or(0.0) - 0.25).abs() < 0.02,
+        "t={:?}",
+        wall.thickness_m
+    );
+    let dx = (wall.line_xy[1][0] - wall.line_xy[0][0]).abs();
+    assert!(dx > 0.15, "expected angled wall dx>0.15, got {dx}");
+}
+
+#[test]
+fn ladder_fixture_classifies_specifically() {
+    use nimer_bim_codec::db::classify_fixture_kind;
+    assert_eq!(
+        classify_fixture_kind("", "Ladder", "OST_SpecialityEquipment").as_deref(),
+        Some("ladder")
+    );
+    assert_eq!(
+        classify_fixture_kind("סולם", "", "OST_SpecialityEquipment").as_deref(),
+        Some("ladder")
+    );
+}
+
+#[test]
+fn section2_resync_ignores_false_interior_rlen_match() {
+    use nimer_bim_codec::real_rvt::{decode_real_partition, CAT_LEVELS, CAT_WALLS};
+
+    let mut s1 = Vec::new();
+    let mut s2 = Vec::new();
+    let build_hdr = |eid: u64, cat: i32, refs: &[u64], bb: Option<[f64; 6]>| -> Vec<u8> {
+        let mut h = build_s1_header_64(eid, cat, -1, refs, bb);
+        h[12 + 38..12 + 46].copy_from_slice(&(-1i64).to_le_bytes());
+        h
+    };
+    s1.extend_from_slice(&build_hdr(501, CAT_LEVELS, &[], None));
+    let mut lvl_body = vec![0u8; 460];
+    let len_l = lvl_body.len();
+    lvl_body[len_l - 56..len_l - 48].copy_from_slice(&0.0f64.to_le_bytes());
+    lvl_body[len_l - 24..len_l - 16].copy_from_slice(&1.0f64.to_le_bytes());
+    let u = utf16le_prefixed("Floor 1");
+    lvl_body[16..16 + u.len()].copy_from_slice(&u);
+    s2.extend_from_slice(&build_s2_block_64(501, &lvl_body));
+
+    // Three placed walls in Section 1 so the parser uses S1+S2 framing.
+    s1.extend_from_slice(&build_hdr(
+        580,
+        CAT_WALLS,
+        &[501],
+        Some([10.0, 10.0, 0.0, 14.0, 10.2, 3.0]),
+    ));
+    s1.extend_from_slice(&build_hdr(
+        581,
+        CAT_WALLS,
+        &[501],
+        Some([10.0, 14.0, 0.0, 14.0, 14.2, 3.0]),
+    ));
+    s1.extend_from_slice(&build_hdr(
+        582,
+        CAT_WALLS,
+        &[501],
+        Some([10.0, 18.0, 0.0, 14.0, 18.2, 3.0]),
+    ));
+
+    // Emit a non-tailed gap carrying a bogus [eid=49136][hash][rlen=256]...[tail=256]
+    // whose span would jump directly across real contiguous records 581 and 582.
+    let gap_start = s2.len();
+    s2.extend_from_slice(&[0xFF; 64]);
+    let fake_eid_pos = s2.len();
+    s2.extend_from_slice(&49_136u64.to_le_bytes());
+    s2.extend_from_slice(&256u32.to_le_bytes());
+    s2.extend_from_slice(&256u32.to_le_bytes());
+    let fake_body_start = s2.len();
+
+    let rec_581 = build_s2_block_64(581, &utf16le_prefixed("Wall 581"));
+    let rec_582 = build_s2_block_64(582, &utf16le_prefixed("Wall 582"));
+    assert!(rec_581.len() + rec_582.len() < 256);
+    s2.extend_from_slice(&rec_581);
+    s2.extend_from_slice(&rec_582);
+    let pad = 256 - (s2.len() - fake_body_start);
+    s2.extend_from_slice(&vec![0u8; pad]);
+    s2.extend_from_slice(&256u32.to_le_bytes());
+    assert!(fake_eid_pos > gap_start);
+
+    // Ensure valid 580 record is present after the gap so both 581 and 582 sit inside the fake span.
+    s2.extend_from_slice(&build_s2_block_64(580, &utf16le_prefixed("Wall 580")));
+
+    let mut payload = s1;
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&s2);
+    let stream = gzip_member_with_custom_trailer(&payload, &[0x21, 0x43, 0x65, 0x87]);
+    let dec = decode_real_partition(&stream, "Partitions/0", 2026, true).expect("decode ok");
+    let w581 = dec.elements.iter().find(|e| e.element_id == 581).unwrap();
+    let w582 = dec.elements.iter().find(|e| e.element_id == 582).unwrap();
+    assert!(w581.name.contains("Wall 581"), "got {:?}", w581.name);
+    assert!(w582.name.contains("Wall 582"), "got {:?}", w582.name);
+}

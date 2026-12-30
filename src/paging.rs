@@ -74,6 +74,9 @@ pub fn gzip_header_len(raw: &[u8], pos: usize) -> Option<usize> {
         return None;
     }
     let flg = raw[pos + 3];
+    if (flg & 0xE0) != 0 {
+        return None;
+    }
     let mut p = pos + 10;
     if (flg & 0x04) != 0 {
         if p + 2 > raw.len() {
@@ -105,6 +108,20 @@ pub fn gzip_header_len(raw: &[u8], pos: usize) -> Option<usize> {
 /// huge containers stay bounded in memory.
 pub fn decode_multi_member_deflate(raw: &[u8], max_inflated: usize) -> Option<PagedDeflateStream> {
     let cap = max_inflated.min(MAX_INFLATED_BYTES);
+    // Strict pass first so inter-member trailers containing accidental 1F 8B 08 bytes never inject
+    // partial garbage chunks into modern multi-member streams (preserving clean EOF + patchability).
+    if let Some(strict) = decode_multi_member_deflate_inner(raw, cap, false) {
+        return Some(strict);
+    }
+    // Fallback for legacy 2008-2011 paged streams whose final member terminates at a page trailer.
+    decode_multi_member_deflate_inner(raw, cap, true)
+}
+
+fn decode_multi_member_deflate_inner(
+    raw: &[u8],
+    cap: usize,
+    allow_partial: bool,
+) -> Option<PagedDeflateStream> {
     let mut pos = 0usize;
     let mut prefix_len: Option<usize> = None;
     let mut members: Vec<DeflateMemberSpan> = Vec::new();
@@ -151,7 +168,7 @@ pub fn decode_multi_member_deflate(raw: &[u8], max_inflated: usize) -> Option<Pa
         let accept = if complete_eof {
             !chunk.is_empty() && consumed > 0
         } else {
-            chunk.len() >= 64 && consumed > 0
+            allow_partial && raw[idx + 3] == 0x00 && chunk.len() >= 64 && consumed > 0
         };
         if accept {
             if prefix_len.is_none() {
