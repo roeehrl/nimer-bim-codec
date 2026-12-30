@@ -42,6 +42,8 @@ pub struct DeflateMemberSpan {
     pub inflated_start: usize,
     /// End offset in concatenated inflated output.
     pub inflated_end: usize,
+    /// True when the raw DEFLATE member terminated at a clean EOF marker.
+    pub complete_eof: bool,
 }
 
 /// Decoded multi-member raw-DEFLATE stream retaining exact original member boundaries so
@@ -130,14 +132,28 @@ pub fn decode_multi_member_deflate(raw: &[u8], max_inflated: usize) -> Option<Pa
         };
         let body_start = idx + hlen;
         let mut dec = DeflateDecoder::new(&raw[body_start..]);
-        let remaining = (cap - inflated.len()) as u64;
+        let remaining = cap - inflated.len();
         let mut chunk = Vec::new();
-        let read_res = dec.by_ref().take(remaining + 1).read_to_end(&mut chunk);
-        let consumed = dec.total_in() as usize;
-        if read_res.is_ok() && !chunk.is_empty() && consumed > 0 {
-            if chunk.len() > (cap - inflated.len()) {
-                chunk.truncate(cap - inflated.len());
+        let mut buf = [0u8; 8192];
+        let mut complete_eof = false;
+        while chunk.len() < remaining {
+            let max_read = buf.len().min(remaining - chunk.len());
+            match dec.read(&mut buf[..max_read]) {
+                Ok(0) => {
+                    complete_eof = true;
+                    break;
+                }
+                Ok(n) => chunk.extend_from_slice(&buf[..n]),
+                Err(_) => break,
             }
+        }
+        let consumed = dec.total_in() as usize;
+        let accept = if complete_eof {
+            !chunk.is_empty() && consumed > 0
+        } else {
+            chunk.len() >= 64 && consumed > 0
+        };
+        if accept {
             if prefix_len.is_none() {
                 prefix_len = Some(idx);
             } else if let Some(prev) = members.last_mut() {
@@ -154,8 +170,9 @@ pub fn decode_multi_member_deflate(raw: &[u8], max_inflated: usize) -> Option<Pa
                 header_len: hlen,
                 inflated_start: inf_start,
                 inflated_end: inf_end,
+                complete_eof,
             });
-            pos = deflate_end;
+            pos = deflate_end.max(idx + 1);
         } else {
             pos = idx + 1;
         }
@@ -205,6 +222,11 @@ pub fn reencode_multi_member_deflate(
         if overlapping.is_empty() {
             out.extend_from_slice(&orig_raw[m.raw_start..m.raw_end]);
             continue;
+        }
+        if !m.complete_eof {
+            return Err(BimError::corrupt_stream(
+                "cannot surgically re-encode partial legacy page stream",
+            ));
         }
 
         // Apply edits clipped to this member's inflated window.

@@ -212,12 +212,32 @@ pub fn to_ifc4(doc: &CanonicalDocument, pset_name: Option<&str>) -> String {
 
     for fx in &doc.fixtures {
         let fid = next_id();
-        let _ = writeln!(
-            out,
-            "#{fid}=IFCFURNISHINGELEMENT('{}',$,'{}',$,$,$,$,$);",
-            ifc_guid("fixture", &fx.id),
-            ifc_esc(&fx.name)
-        );
+        match fx.fixture_kind.as_str() {
+            "column" => {
+                let _ = writeln!(
+                    out,
+                    "#{fid}=IFCCOLUMN('{}',$,'{}',$,$,$,$,$,.COLUMN.);",
+                    ifc_guid("column", &fx.id),
+                    ifc_esc(&fx.name)
+                );
+            }
+            "beam" => {
+                let _ = writeln!(
+                    out,
+                    "#{fid}=IFCBEAM('{}',$,'{}',$,$,$,$,$,.BEAM.);",
+                    ifc_guid("beam", &fx.id),
+                    ifc_esc(&fx.name)
+                );
+            }
+            _ => {
+                let _ = writeln!(
+                    out,
+                    "#{fid}=IFCFURNISHINGELEMENT('{}',$,'{}',$,$,$,$,$);",
+                    ifc_guid("fixture", &fx.id),
+                    ifc_esc(&fx.name)
+                );
+            }
+        }
         if let Some(sr) = fx
             .storey_id
             .as_ref()
@@ -226,6 +246,57 @@ pub fn to_ifc4(doc: &CanonicalDocument, pset_name: Option<&str>) -> String {
             .or(default_storey)
         {
             contained.entry(sr).or_default().push(format!("#{fid}"));
+        }
+    }
+
+    for st_el in &doc.stairs {
+        let sid = next_id();
+        let _ = writeln!(
+            out,
+            "#{sid}=IFCSTAIR('{}',$,'{}',$,$,$,$,$,.NOTDEFINED.);",
+            ifc_guid("stair", &st_el.id),
+            ifc_esc(&st_el.name)
+        );
+        if let Some(sr) = st_el
+            .storey_id
+            .as_ref()
+            .and_then(|k| storey_map.get(k))
+            .copied()
+            .or(default_storey)
+        {
+            contained.entry(sr).or_default().push(format!("#{sid}"));
+        }
+    }
+
+    for rl in &doc.railings {
+        let rid = next_id();
+        let _ = writeln!(
+            out,
+            "#{rid}=IFCRAILING('{}',$,'{}',$,$,$,$,$,.NOTDEFINED.);",
+            ifc_guid("railing", &rl.id),
+            ifc_esc(&rl.name)
+        );
+        if let Some(sr) = rl
+            .storey_id
+            .as_ref()
+            .and_then(|k| storey_map.get(k))
+            .copied()
+            .or(default_storey)
+        {
+            contained.entry(sr).or_default().push(format!("#{rid}"));
+        }
+    }
+
+    for g in &doc.grids {
+        let gid = next_id();
+        let _ = writeln!(
+            out,
+            "#{gid}=IFCGRID('{}',$,'{}',$,$,$,$,$,$,$,$);",
+            ifc_guid("grid", &g.id),
+            ifc_esc(&g.name)
+        );
+        if let Some(sr) = default_storey {
+            contained.entry(sr).or_default().push(format!("#{gid}"));
         }
     }
 

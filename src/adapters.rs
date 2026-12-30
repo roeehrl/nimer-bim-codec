@@ -179,6 +179,47 @@ pub struct OpaqueElementRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalDimensionSegment {
+    pub value_m: f64,
+    pub start_xy: [f64; 2],
+    pub end_xy: [f64; 2],
+    pub mid_xy: [f64; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_override: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalDimension {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub elevation_m: f64,
+    pub dir_xy: [f64; 2],
+    pub line_anchor_xy: [f64; 2],
+    pub witnesses_xy: Vec<[f64; 2]>,
+    pub segments: Vec<CanonicalDimensionSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalGrid {
+    pub id: String,
+    pub name: String,
+    pub start_xy: [f64; 2],
+    pub end_xy: [f64; 2],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CanonicalTextNote {
+    pub id: String,
+    pub storey_id: Option<String>,
+    pub position_xy: [f64; 2],
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanonicalDocument {
     pub schema_version: String,
     pub source_format: String,
@@ -201,6 +242,12 @@ pub struct CanonicalDocument {
     pub spaces: Vec<CanonicalSpace>,
     pub fixtures: Vec<CanonicalFixture>,
     pub family_symbols: Vec<FamilySymbolRecord>,
+    #[serde(default)]
+    pub dimensions: Vec<CanonicalDimension>,
+    #[serde(default)]
+    pub grids: Vec<CanonicalGrid>,
+    #[serde(default)]
+    pub text_notes: Vec<CanonicalTextNote>,
     pub opaque_elements: Vec<OpaqueElementRecord>,
     pub plan_projections_2d: Vec<PlanProjection2D>,
     pub file_report: FileReport,
@@ -375,6 +422,9 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
 
     let mut elements = Vec::new();
     let mut family_symbols = Vec::new();
+    let mut dimensions: Vec<CanonicalDimension> = Vec::new();
+    let mut grids: Vec<CanonicalGrid> = Vec::new();
+    let mut text_notes: Vec<CanonicalTextNote> = Vec::new();
     let mut survey_offset_m = [0.0f64; 3];
     let mut true_north_rad = 0.0f64;
     let mut report_entries = Vec::new();
@@ -413,6 +463,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             }
         }
     }
+    crate::real_rvt::finalize_global_label_graph(&mut global_graph);
     for path in part_paths {
         let Some(bytes) = cfbf.get_stream(path) else {
             continue;
@@ -439,6 +490,9 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             Some(&global_graph),
         ) {
             family_symbols.extend(real_part.family_symbols);
+            dimensions.extend(real_part.dimensions);
+            grids.extend(real_part.grids);
+            text_notes.extend(real_part.text_notes);
             for mut el in real_part.elements {
                 if !el.is_opaque && el.element_id > 10 {
                     if let Some(&prev_idx) = seen_idx_by_eid.get(&el.element_id) {
@@ -836,6 +890,32 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                 el.storey_id = Some(cur);
             }
         }
+        for dim in &mut dimensions {
+            if let Some(sid) = &dim.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = level_remap.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                dim.storey_id = Some(cur);
+            }
+        }
+        for tn in &mut text_notes {
+            if let Some(sid) = &tn.storey_id {
+                let mut cur = sid.clone();
+                for _ in 0..8 {
+                    if let Some(next) = level_remap.get(&cur) {
+                        cur = next.clone();
+                    } else {
+                        break;
+                    }
+                }
+                tn.storey_id = Some(cur);
+            }
+        }
     }
 
     let level_z: BTreeMap<String, f64> = level_list
@@ -886,21 +966,21 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
     // same XY center as their parent window on the same storey).
     let mut kept_openings: Vec<usize> = Vec::new();
     let mut drop_indices: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
-    let opening_rank = |el: &BimElement| -> (u8, u8, u8, i64) {
+    let opening_rank = |el: &BimElement| -> (u8, u8, u8, u8, i64) {
         let low = el.name.to_ascii_lowercase();
         let non_sub = u8::from(
             !low.contains("shade box") && !el.name.contains("ארגז תריס") && low != "<none>",
         );
-        let non_gen = u8::from(!is_generic_element_name(&el.name, el.element_id, &el.kind));
-        let blast_or_heb = u8::from(
-            el.parameters.get("is_blast").and_then(|v| v.as_bool()) == Some(true)
-                || el
-                    .name
-                    .chars()
-                    .any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c)),
+        let is_true_blast =
+            u8::from(el.parameters.get("is_blast").and_then(|v| v.as_bool()) == Some(true));
+        let has_heb = u8::from(
+            el.name
+                .chars()
+                .any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c)),
         );
+        let non_gen = u8::from(!is_generic_element_name(&el.name, el.element_id, &el.kind));
         let area_mm = ((el.width_m.unwrap_or(0.0) * el.height_m.unwrap_or(0.0)) * 1000.0) as i64;
-        (non_sub, blast_or_heb, non_gen, area_mm)
+        (non_sub, is_true_blast, has_heb, non_gen, area_mm)
     };
     for idx in 0..elements.len() {
         if !matches!(
@@ -1118,8 +1198,13 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                     parameters: el.parameters.clone(),
                 });
             }
-            BimElementKind::Fixture => {
+            BimElementKind::Fixture | BimElementKind::Column | BimElementKind::Beam => {
                 let pos = el.line_xy.first().copied().unwrap_or([0.0, 0.0]);
+                let fallback_fk = match el.kind {
+                    BimElementKind::Column => "column",
+                    BimElementKind::Beam => "beam",
+                    _ => "furniture",
+                };
                 fixtures.push(CanonicalFixture {
                     id: el.id.clone(),
                     storey_id: el.storey_id.clone(),
@@ -1129,7 +1214,7 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                     fixture_kind: el
                         .fixture_kind
                         .clone()
-                        .unwrap_or_else(|| "furniture".into()),
+                        .unwrap_or_else(|| fallback_fk.into()),
                     position_xy: pos,
                     width_m: el.width_m.unwrap_or(0.60),
                     depth_m: el.depth_m.unwrap_or(0.60),
@@ -1178,6 +1263,98 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         });
     }
 
+    // Deduplicate identical dimension chains across duplicate plan views of the same storey.
+    let mut seen_dim_keys: std::collections::BTreeSet<(String, i64, i64, i64, i64, usize, i64)> =
+        std::collections::BTreeSet::new();
+    dimensions.retain(|dim| {
+        if dim.segments.is_empty() {
+            return false;
+        }
+        let sid = dim.storey_id.clone().unwrap_or_default();
+        let first = dim.segments[0].start_xy;
+        let last = dim.segments[dim.segments.len() - 1].end_xy;
+        let q = |v: f64| (v * 20.0).round() as i64;
+        let (ax, ay, bx, by) = if (q(first[0]), q(first[1])) <= (q(last[0]), q(last[1])) {
+            (q(first[0]), q(first[1]), q(last[0]), q(last[1]))
+        } else {
+            (q(last[0]), q(last[1]), q(first[0]), q(first[1]))
+        };
+        let total_q = q(dim.segments.iter().map(|s| s.value_m).sum());
+        seen_dim_keys.insert((sid, ax, ay, bx, by, dim.segments.len(), total_q))
+    });
+
+    // Deduplicate nearly identical grids (same name and rounded endpoints).
+    let mut seen_grid_keys: std::collections::BTreeSet<(String, i64, i64, i64, i64)> =
+        std::collections::BTreeSet::new();
+    grids.retain(|g| {
+        let q = |v: f64| (v * 10.0).round() as i64;
+        seen_grid_keys.insert((
+            g.name.clone(),
+            q(g.start_xy[0]),
+            q(g.start_xy[1]),
+            q(g.end_xy[0]),
+            q(g.end_xy[1]),
+        ))
+    });
+
+    let mut seen_note_keys: std::collections::BTreeSet<(String, i64, i64, String)> =
+        std::collections::BTreeSet::new();
+    text_notes.retain(|tn| {
+        let q = |v: f64| (v * 10.0).round() as i64;
+        seen_note_keys.insert((
+            tn.storey_id.clone().unwrap_or_default(),
+            q(tn.position_xy[0]),
+            q(tn.position_xy[1]),
+            tn.text.clone(),
+        ))
+    });
+
+    // Deduplicate identical dimension chains across duplicate plan views of the same storey.
+    let mut seen_dim_keys: std::collections::BTreeSet<(String, i64, i64, i64, i64, usize, i64)> =
+        std::collections::BTreeSet::new();
+    dimensions.retain(|dim| {
+        if dim.segments.is_empty() {
+            return false;
+        }
+        let sid = dim.storey_id.clone().unwrap_or_default();
+        let first = dim.segments[0].start_xy;
+        let last = dim.segments[dim.segments.len() - 1].end_xy;
+        let q = |v: f64| (v * 20.0).round() as i64;
+        let (ax, ay, bx, by) = if (q(first[0]), q(first[1])) <= (q(last[0]), q(last[1])) {
+            (q(first[0]), q(first[1]), q(last[0]), q(last[1]))
+        } else {
+            (q(last[0]), q(last[1]), q(first[0]), q(first[1]))
+        };
+        let total_q = q(dim.segments.iter().map(|s| s.value_m).sum());
+        seen_dim_keys.insert((sid, ax, ay, bx, by, dim.segments.len(), total_q))
+    });
+
+    // Deduplicate nearly identical grids (same name and rounded endpoints).
+    let mut seen_grid_keys: std::collections::BTreeSet<(String, i64, i64, i64, i64)> =
+        std::collections::BTreeSet::new();
+    grids.retain(|g| {
+        let q = |v: f64| (v * 10.0).round() as i64;
+        seen_grid_keys.insert((
+            g.name.clone(),
+            q(g.start_xy[0]),
+            q(g.start_xy[1]),
+            q(g.end_xy[0]),
+            q(g.end_xy[1]),
+        ))
+    });
+
+    let mut seen_note_keys: std::collections::BTreeSet<(String, i64, i64, String)> =
+        std::collections::BTreeSet::new();
+    text_notes.retain(|tn| {
+        let q = |v: f64| (v * 10.0).round() as i64;
+        seen_note_keys.insert((
+            tn.storey_id.clone().unwrap_or_default(),
+            q(tn.position_xy[0]),
+            q(tn.position_xy[1]),
+            tn.text.clone(),
+        ))
+    });
+
     let file_report = FileReport {
         format: file_ext_hint.to_ascii_lowercase(),
         format_year: basic_file_info.format_year,
@@ -1219,6 +1396,9 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         spaces,
         fixtures,
         family_symbols,
+        dimensions,
+        grids,
+        text_notes,
         opaque_elements,
         plan_projections_2d,
         file_report,

@@ -525,7 +525,7 @@ fn s1_decoder_handles_labels_foundation_curtain_sleeve_blast_sill_and_railing() 
     ));
     raw_s2.extend_from_slice(&build_s2_block_64(
         304,
-        &s2_instance_body([3.0, 2.0, 3.3, 4.06, 2.25, 5.38], None, "DR_MMD - Nagarut"),
+        &s2_instance_body([3.0, 2.0, 3.3, 4.06, 2.25, 5.38], None, "DR_MMD"),
     ));
 
     // Sunken living-room chair overlapping Foundation/Level 1 (-0.35..0.55) -> assigned Level 1
@@ -1055,4 +1055,253 @@ fn pipe_sleeve_windows_and_coarse_non_brep_room_duplicates_are_dropped() {
     clip_overlapping_room_boxes(&mut rooms);
     let ids: Vec<&str> = rooms.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(ids, vec!["r-exact"]);
+}
+
+#[test]
+fn chunked_partial_legacy_deflate_reads_prefix_and_refuses_patch() {
+    let mut payload = Vec::with_capacity(96 * 1024);
+    for i in 0..(96 * 1024 / 4) {
+        payload.extend_from_slice(&(i as u32).to_le_bytes());
+    }
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&payload).unwrap();
+    let compressed = enc.finish().unwrap();
+    // Truncate mid-stream after enough bytes to yield well over 64 B of valid prefix.
+    let mut truncated = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x0B];
+    truncated.extend_from_slice(&compressed[..compressed.len() / 2]);
+
+    let decoded =
+        decode_multi_member_deflate(&truncated, 4 * 1024 * 1024).expect("partial prefix recovered");
+    assert!(decoded.inflated.len() >= 64);
+    assert!(decoded.members.iter().any(|m| !m.complete_eof));
+    assert!(reencode_multi_member_deflate(&decoded, &truncated, &[(0, 4, vec![0xAA; 4])]).is_err());
+}
+
+#[test]
+fn binary_param_tuples_decode_32bit_and_64bit_widths_heights_and_sills() {
+    use nimer_bim_codec::real_rvt::{
+        extract_binary_params, BIP_FAMILY_HEIGHT, BIP_FAMILY_WIDTH, BIP_SILL_HEIGHT,
+    };
+    const FT_PER_M: f64 = 1.0 / 0.3048;
+
+    let mut b64 = vec![0u8; 32];
+    for (val_m, pid) in [
+        (0.80f64, BIP_FAMILY_WIDTH),
+        (2.00f64, BIP_FAMILY_HEIGHT),
+        (0.90f64, BIP_SILL_HEIGHT),
+    ] {
+        b64.extend_from_slice(&(val_m * FT_PER_M).to_le_bytes());
+        b64.extend_from_slice(&(-1i64).to_le_bytes());
+        b64.extend_from_slice(&pid.to_le_bytes());
+    }
+    let m64 = extract_binary_params(&b64, 0, true, true);
+    assert!((m64.first_m(BIP_FAMILY_WIDTH, 0.4, 4.0).unwrap() - 0.80).abs() < 1e-3);
+    assert!((m64.first_m(BIP_FAMILY_HEIGHT, 0.4, 4.0).unwrap() - 2.00).abs() < 1e-3);
+    assert!((m64.first_m(BIP_SILL_HEIGHT, 0.0, 4.0).unwrap() - 0.90).abs() < 1e-3);
+
+    let mut b32 = vec![0u8; 32];
+    for (val_m, pid) in [
+        (1.20f64, BIP_FAMILY_WIDTH as i32),
+        (1.50f64, BIP_FAMILY_HEIGHT as i32),
+    ] {
+        b32.extend_from_slice(&(val_m * FT_PER_M).to_le_bytes());
+        b32.extend_from_slice(&(-1i32).to_le_bytes());
+        b32.extend_from_slice(&pid.to_le_bytes());
+    }
+    let m32 = extract_binary_params(&b32, 0, false, true);
+    assert!((m32.first_m(BIP_FAMILY_WIDTH, 0.4, 4.0).unwrap() - 1.20).abs() < 1e-3);
+    assert!((m32.first_m(BIP_FAMILY_HEIGHT, 0.4, 4.0).unwrap() - 1.50).abs() < 1e-3);
+}
+
+#[test]
+fn rtf_ansicpg1255_hebrew_text_note_decodes_cleanly() {
+    use nimer_bim_codec::real_rvt::extract_rtf_or_utf16_text;
+    let rtf = br"{\rtf1\ansi\ansicpg1255{\fonttbl{\f0 Arial;}}\'f7\'e5\'ee\'e4 2}";
+    let mut body = Vec::new();
+    body.extend_from_slice(&(rtf.len() as u32).to_le_bytes());
+    body.extend_from_slice(rtf);
+    let txt = extract_rtf_or_utf16_text(&body).expect("rtf decoded");
+    assert_eq!(txt, "קומה 2");
+}
+
+#[test]
+fn column_beam_and_grid_emit_expected_ifc4_entities() {
+    use nimer_bim_codec::adapters::{CanonicalFixture, CanonicalGrid};
+    use nimer_bim_codec::db::BimElementKind;
+    use nimer_bim_codec::export::to_ifc4;
+    use nimer_bim_codec::real_rvt::{CAT_FRAMING, CAT_LEVELS, CAT_STRUCTURAL_COLUMNS};
+    use std::collections::BTreeSet;
+
+    let mut s1 = Vec::new();
+    let mut s2 = Vec::new();
+    let mut live_set = BTreeSet::new();
+    for id in [501u64, 540, 541] {
+        live_set.insert(id);
+    }
+    let build_hdr = |eid: u64, cat: i32, refs: &[u64], bb: Option<[f64; 6]>| -> Vec<u8> {
+        let mut h = build_s1_header_64(eid, cat, -1, refs, bb);
+        h[12 + 38..12 + 46].copy_from_slice(&(-1i64).to_le_bytes());
+        h
+    };
+    s1.extend_from_slice(&build_hdr(501, CAT_LEVELS, &[], None));
+    let mut lvl_body = vec![0u8; 460];
+    let len_l = lvl_body.len();
+    lvl_body[len_l - 56..len_l - 48].copy_from_slice(&0.0f64.to_le_bytes());
+    lvl_body[len_l - 24..len_l - 16].copy_from_slice(&1.0f64.to_le_bytes());
+    let u = utf16le_prefixed("Floor 1");
+    lvl_body[16..16 + u.len()].copy_from_slice(&u);
+    s2.extend_from_slice(&build_s2_block_64(501, &lvl_body));
+
+    s1.extend_from_slice(&build_hdr(
+        540,
+        CAT_STRUCTURAL_COLUMNS,
+        &[501],
+        Some([10.0, 10.0, 0.0, 10.4, 10.4, 3.0]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(540, &utf16le_prefixed("C40x40")));
+    s1.extend_from_slice(&build_hdr(
+        541,
+        CAT_FRAMING,
+        &[501],
+        Some([10.0, 10.0, 2.6, 15.0, 10.3, 3.0]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(541, &utf16le_prefixed("B30x40")));
+    s1.extend_from_slice(&build_hdr(
+        542,
+        CAT_FRAMING,
+        &[501],
+        Some([10.0, 14.0, 2.6, 15.0, 14.3, 3.0]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(542, &utf16le_prefixed("B30x40")));
+
+    let mut payload = s1;
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&s2);
+    let stream = gzip_member_with_custom_trailer(&payload, &[0xAA, 0xBB, 0xCC, 0xDD]);
+    let mut cfbf = CfbfDocument::new(CfbfVersion::V3);
+    let mut bfi = vec![0x0A, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let kv = "Worksharing: Not enabled\r\nFormat: 2026\r\nBuild: 20260101_1200(x64)\r\nLocale when saved: ENU\r\n";
+    for ch in kv.encode_utf16() {
+        bfi.extend_from_slice(&ch.to_le_bytes());
+    }
+    cfbf.set_stream("BasicFileInfo", bfi);
+    let mut et = Vec::new();
+    et.extend_from_slice(&0x0583u16.to_le_bytes());
+    et.extend_from_slice(&4u32.to_le_bytes());
+    for eid in [501u64, 540, 541, 542] {
+        let mut row = vec![0u8; 40];
+        row[0..8].copy_from_slice(&eid.to_le_bytes());
+        et.extend_from_slice(&row);
+    }
+    let mut et_stream = vec![0x01, 0, 0, 0, 0, 0, 0, 0];
+    et_stream.extend_from_slice(&gzip_member_with_custom_trailer(
+        &et,
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+    ));
+    cfbf.set_stream("Global/ElemTable", et_stream);
+    cfbf.set_stream("Partitions/0", stream);
+    let bytes = cfbf.serialize().expect("cfbf bytes");
+
+    let mut doc = read_bim_bytes(&bytes, "rvt").expect("read doc");
+    assert!(doc
+        .elements
+        .iter()
+        .any(|e| e.kind == BimElementKind::Column && e.element_id == 540));
+    assert!(doc
+        .elements
+        .iter()
+        .any(|e| e.kind == BimElementKind::Beam && e.element_id == 541));
+    assert!(doc
+        .fixtures
+        .iter()
+        .any(|f: &CanonicalFixture| f.fixture_kind == "column"));
+    assert!(doc
+        .fixtures
+        .iter()
+        .any(|f: &CanonicalFixture| f.fixture_kind == "beam"));
+    doc.grids.push(CanonicalGrid {
+        id: "grid-0-1".into(),
+        name: "A".into(),
+        start_xy: [0.0, 0.0],
+        end_xy: [0.0, 10.0],
+    });
+    let ifc = to_ifc4(&doc, None);
+    assert!(ifc.contains("IFCCOLUMN("));
+    assert!(ifc.contains("IFCBEAM("));
+    assert!(ifc.contains("IFCGRID("));
+}
+
+#[test]
+fn move_xy_patches_both_section1_and_section2_bboxes_in_sync() {
+    use nimer_bim_codec::real_rvt::{
+        decode_real_partition, patch_real_partition_stream, RealBimEdit, CAT_DOORS, CAT_LEVELS,
+        CAT_WALLS,
+    };
+    const FT_PER_M: f64 = 1.0 / 0.3048;
+
+    let mut s1 = Vec::new();
+    let mut s2 = Vec::new();
+    let build_hdr = |eid: u64, cat: i32, refs: &[u64], bb: Option<[f64; 6]>| -> Vec<u8> {
+        let mut h = build_s1_header_64(eid, cat, -1, refs, bb);
+        h[12 + 38..12 + 46].copy_from_slice(&(-1i64).to_le_bytes());
+        h
+    };
+    s1.extend_from_slice(&build_hdr(501, CAT_LEVELS, &[], None));
+    let mut lvl_body = vec![0u8; 460];
+    let len_l = lvl_body.len();
+    lvl_body[len_l - 56..len_l - 48].copy_from_slice(&0.0f64.to_le_bytes());
+    lvl_body[len_l - 24..len_l - 16].copy_from_slice(&1.0f64.to_le_bytes());
+    let u = utf16le_prefixed("Floor 1");
+    lvl_body[16..16 + u.len()].copy_from_slice(&u);
+    s2.extend_from_slice(&build_s2_block_64(501, &lvl_body));
+
+    // Place wall + door far enough from origin to avoid sandbox filtering
+    let wbb = [10.0f64, 20.0, 0.0, 14.0, 20.2, 3.0];
+    let dbb = [11.5f64, 19.9, 0.0, 12.4, 20.3, 2.1];
+    s1.extend_from_slice(&build_hdr(550, CAT_WALLS, &[501], Some(wbb)));
+    s2.extend_from_slice(&build_s2_block_64(550, &utf16le_prefixed("Wall 200")));
+    s1.extend_from_slice(&build_hdr(
+        552,
+        CAT_WALLS,
+        &[501],
+        Some([10.0, 24.0, 0.0, 14.0, 24.2, 3.0]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(552, &utf16le_prefixed("Wall 200")));
+    s1.extend_from_slice(&build_hdr(551, CAT_DOORS, &[501, 550], Some(dbb)));
+
+    // Put a matching tight bbox (<6d>) inside Section 2 for the door.
+    let mut dbody = vec![0u8; 160];
+    let dname = utf16le_prefixed("90/210 Door");
+    dbody[8..8 + dname.len()].copy_from_slice(&dname);
+    for (idx, val_m) in dbb.iter().enumerate() {
+        let off = 64 + idx * 8;
+        dbody[off..off + 8].copy_from_slice(&(val_m * FT_PER_M).to_le_bytes());
+    }
+    s2.extend_from_slice(&build_s2_block_64(551, &dbody));
+
+    let mut payload = s1;
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&s2);
+    let stream = gzip_member_with_custom_trailer(&payload, &[0x12, 0x34, 0x56, 0x78]);
+
+    let (patched, count) = patch_real_partition_stream(
+        &stream,
+        "Partitions/0",
+        2026,
+        true,
+        &[RealBimEdit::MoveXy {
+            element_id: "bim-0-551".into(),
+            dx_m: 1.5,
+            dy_m: -0.5,
+        }],
+    )
+    .expect("patch ok")
+    .expect("patch applied");
+    assert_eq!(count, 1);
+
+    let after = decode_real_partition(&patched, "Partitions/0", 2026, true).expect("re-read ok");
+    let door = after.elements.iter().find(|e| e.element_id == 551).unwrap();
+    let pos = door.line_xy[0];
+    assert!((pos[0] - 13.45).abs() < 0.05, "unexpected x={}", pos[0]);
+    assert!((pos[1] - 19.60).abs() < 0.05, "unexpected y={}", pos[1]);
 }
