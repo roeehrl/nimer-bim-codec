@@ -689,11 +689,32 @@ fn build_from_s1_headers(
             }
         }
     }
+    let mut referenced_type_eids: BTreeSet<u64> = BTreeSet::new();
     for h in headers {
-        if !local_origin_box.contains(&h.eid) && matches!(h.cat, CAT_DOORS | CAT_WINDOWS) {
-            for &r in &h.refs {
-                if r != h.eid && local_cat_by_eid.get(&r).copied() == Some(h.cat) {
-                    local_is_type.insert(r);
+        if !local_origin_box.contains(&h.eid) {
+            if matches!(h.cat, CAT_DOORS | CAT_WINDOWS) {
+                for &r in &h.refs {
+                    if r != h.eid && local_cat_by_eid.get(&r).copied() == Some(h.cat) {
+                        local_is_type.insert(r);
+                        referenced_type_eids.insert(r);
+                    }
+                }
+            } else if matches!(
+                h.cat,
+                CAT_CURTAIN_PANELS
+                    | CAT_CURTAIN_MULLIONS
+                    | CAT_FURNITURE
+                    | CAT_FURNITURE_SYSTEMS
+                    | CAT_CASEWORK
+                    | CAT_PLUMBING
+                    | CAT_SPECIALITY
+                    | CAT_COLUMNS
+                    | CAT_STRUCTURAL_COLUMNS
+            ) {
+                for &r in &h.refs {
+                    if r != h.eid && local_cat_by_eid.get(&r).copied() == Some(h.cat) {
+                        referenced_type_eids.insert(r);
+                    }
                 }
             }
         }
@@ -764,7 +785,13 @@ fn build_from_s1_headers(
             continue;
         }
         if let Some(_bb) = h.bbox_m {
-            physical_headers.push(h);
+            let is_proto_def = referenced_type_eids.contains(&h.eid)
+                && (h.refs.is_empty() || local_origin_box.contains(&h.eid));
+            if !is_proto_def {
+                physical_headers.push(h);
+            } else {
+                opaque_count += 1;
+            }
         } else {
             // Type / family symbol entry (no placed 3D world bbox).
             let (_tid, lbls) = resolve_type_and_labels(
@@ -1099,7 +1126,12 @@ fn build_from_s1_headers(
         {
             let rcx = (rx0 + rx1) * 0.5;
             let rcy = (ry0 + ry1) * 0.5;
-            if rcx.abs() < 0.5 && rcy.abs() < 0.5 && rz0.abs() < 0.5 {
+            if (rcx.abs() < 0.5 && rcy.abs() < 0.5 && rz0.abs() < 0.5)
+                || (matches!(kind, BimElementKind::Door | BimElementKind::Window)
+                    && h.refs.is_empty()
+                    && rcx.abs() < 1.5
+                    && rcy.abs() < 1.5)
+            {
                 continue;
             }
         }
@@ -1733,14 +1765,25 @@ fn build_from_s1_headers(
                 el.height_m = Some(r_h);
             }
             BimElementKind::Fixture | BimElementKind::Column | BimElementKind::Beam => {
-                let (fx0, fy0, fz0, fx1, fy1, fz1, hand_xy) = if let Some(pl) = &s2_placement {
-                    let tbb = pl.tight_bb_m.unwrap_or([x0, y0, z0, x1, y1, z1]);
-                    (tbb[0], tbb[1], tbb[2], tbb[3], tbb[4], tbb[5], pl.hand_xy)
-                } else {
-                    (x0, y0, z0, x1, y1, z1, None)
-                };
-                let cx = (fx0 + fx1) * 0.5;
-                let cy = (fy0 + fy1) * 0.5;
+                let (fx0, fy0, fz0, fx1, fy1, fz1, hand_xy, facing_xy, insert_xy) =
+                    if let Some(pl) = &s2_placement {
+                        let tbb = pl.tight_bb_m.unwrap_or([x0, y0, z0, x1, y1, z1]);
+                        (
+                            tbb[0],
+                            tbb[1],
+                            tbb[2],
+                            tbb[3],
+                            tbb[4],
+                            tbb[5],
+                            pl.hand_xy,
+                            pl.facing_xy,
+                            pl.insert_xy,
+                        )
+                    } else {
+                        (x0, y0, z0, x1, y1, z1, None, None, None)
+                    };
+                let mut cx = (fx0 + fx1) * 0.5;
+                let mut cy = (fy0 + fy1) * 0.5;
                 let fdx = (fx1 - fx0).max(0.08).clamp(0.08, 12.0);
                 let fdy = (fy1 - fy0).max(0.08).clamp(0.08, 12.0);
                 let h_m = inst_params
@@ -1749,7 +1792,7 @@ fn build_from_s1_headers(
                     .or_else(|| type_params.and_then(|pm| pm.first_m(BIP_FAMILY_HEIGHT, 0.08, 8.0)))
                     .unwrap_or_else(|| (fz1 - fz0).max(0.08))
                     .clamp(0.08, 8.0);
-                let rot_rad = hand_xy.map(|hv| hv[1].atan2(hv[0])).unwrap_or(0.0);
+                let mut rot_rad = hand_xy.map(|hv| hv[1].atan2(hv[0])).unwrap_or(0.0);
                 let (mut w, mut d) = if let (Some(bw), Some(bd)) = (
                     inst_params
                         .as_ref()
@@ -1824,17 +1867,92 @@ fn build_from_s1_headers(
                         &kind,
                     )
                 };
-                if matches!(fkind.as_str(), "wc" | "toilet")
-                    && h.cat == CAT_PLUMBING
-                    && w.max(d) > 0.85
-                {
-                    if w >= d {
-                        w = 0.66;
-                        d = 0.40;
-                    } else {
-                        w = 0.40;
-                        d = 0.66;
+                let mut geometry_adjusted = false;
+                // Align fixture pose/axes with nimer-geom local conventions and clamp
+                // embedded accessibility-clearance bboxes on plumbing families.
+                match fkind.as_str() {
+                    "wardrobe" => {
+                        rot_rad =
+                            resolve_wardrobe_rotation_rad(rot_rad, [cx, cy], facing_xy, insert_xy);
                     }
+                    "bed_single" | "bed_double" | "bed" => {
+                        let (bw, bd, brot, swapped) = resolve_bed_dims_and_rotation_rad(
+                            w,
+                            d,
+                            rot_rad,
+                            [cx, cy],
+                            facing_xy,
+                            insert_xy,
+                        );
+                        w = bw;
+                        d = bd;
+                        rot_rad = brot;
+                        geometry_adjusted |= swapped;
+                    }
+                    "wc" | "toilet" => {
+                        if let Some((ncx, ncy, nw, nd, nrot, adj)) = normalize_plumbing_fixture_pose(
+                            PlumbingClampKind::Wc,
+                            h.cat == CAT_PLUMBING,
+                            [cx, cy],
+                            [fx0, fy0, fx1, fy1],
+                            w,
+                            d,
+                            rot_rad,
+                            hand_xy,
+                            facing_xy,
+                            insert_xy,
+                        ) {
+                            cx = ncx;
+                            cy = ncy;
+                            w = nw;
+                            d = nd;
+                            rot_rad = nrot;
+                            geometry_adjusted |= adj;
+                        }
+                    }
+                    "basin" | "sink" => {
+                        if let Some((ncx, ncy, nw, nd, nrot, adj)) = normalize_plumbing_fixture_pose(
+                            PlumbingClampKind::Basin,
+                            h.cat == CAT_PLUMBING,
+                            [cx, cy],
+                            [fx0, fy0, fx1, fy1],
+                            w,
+                            d,
+                            rot_rad,
+                            hand_xy,
+                            facing_xy,
+                            insert_xy,
+                        ) {
+                            cx = ncx;
+                            cy = ncy;
+                            w = nw;
+                            d = nd;
+                            rot_rad = nrot;
+                            geometry_adjusted |= adj;
+                        }
+                    }
+                    "bath" => {
+                        if let Some((ncx, ncy, nw, nd, nrot, adj)) = normalize_plumbing_fixture_pose(
+                            PlumbingClampKind::Bath,
+                            h.cat == CAT_PLUMBING,
+                            [cx, cy],
+                            [fx0, fy0, fx1, fy1],
+                            w,
+                            d,
+                            rot_rad,
+                            hand_xy,
+                            facing_xy,
+                            insert_xy,
+                        ) {
+                            cx = ncx;
+                            cy = ncy;
+                            w = nw;
+                            d = nd;
+                            rot_rad = nrot;
+                            geometry_adjusted |= adj;
+                        }
+                    }
+                    _ => {}
                 }
                 let mat = if matches!(fkind.as_str(), "column" | "beam") {
                     "concrete"
@@ -1855,7 +1973,7 @@ fn build_from_s1_headers(
                     el.parameters
                         .insert("is_mirrored".into(), serde_json::json!(true));
                 }
-                if rot_rad.sin().abs() <= 0.01 {
+                if !geometry_adjusted && rot_rad.sin().abs() <= 0.01 {
                     let poly = [[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]];
                     el.grep = Some(extrude_polygon_prism(&poly, fz0, fz1, mat));
                 } else {
@@ -2431,8 +2549,8 @@ fn build_from_s1_headers(
                         locked: false,
                         is_opaque: false,
                         original_blob_hex: None,
-                        elevation_m: Some(z_min),
-                        height_m: Some((z_max - z_min).max(0.5)),
+                        elevation_m: Some(0.0),
+                        height_m: Some(z_max.max(0.5)),
                         thickness_m: Some(0.08),
                         width_m: None,
                         depth_m: None,
@@ -5519,6 +5637,232 @@ fn extract_pitched_roof_grep(
     })
 }
 
+fn resolve_wardrobe_rotation_rad(
+    fallback_rot_rad: f64,
+    center_xy: [f64; 2],
+    facing_xy: Option<[f64; 2]>,
+    insert_xy: Option<[f64; 2]>,
+) -> f64 {
+    let Some(fv) = facing_xy else {
+        // Without a binary facing vector, flip the default 0° orientation so local -Y
+        // (nimer-geom wardrobe doors) points toward +Y instead of into a -Y wall.
+        return fallback_rot_rad + std::f64::consts::PI;
+    };
+    let flen = fv[0].hypot(fv[1]);
+    if flen < 1e-6 {
+        return fallback_rot_rad + std::f64::consts::PI;
+    }
+    let mut fx = fv[0] / flen;
+    let mut fy = fv[1] / flen;
+    // In placed casework records, the 12-double transform has det=+1 even when
+    // flipped; the family origin (insert_xy) lies on the door side relative to center.
+    if let Some(ins) = insert_xy {
+        let dot = (ins[0] - center_xy[0]) * fx + (ins[1] - center_xy[1]) * fy;
+        if dot < -0.05 {
+            fx = -fx;
+            fy = -fy;
+        }
+    }
+    // nimer-geom puts wardrobe doors at local -Y; rotating (0, -1) by rot gives (sin rot, -cos rot).
+    fx.atan2(-fy)
+}
+
+fn resolve_bed_dims_and_rotation_rad(
+    w: f64,
+    d: f64,
+    fallback_rot_rad: f64,
+    center_xy: [f64; 2],
+    facing_xy: Option<[f64; 2]>,
+    insert_xy: Option<[f64; 2]>,
+) -> (f64, f64, f64, bool) {
+    let Some(fv) = facing_xy else {
+        if d > w * 1.25 {
+            return (d, w, fallback_rot_rad + std::f64::consts::FRAC_PI_2, true);
+        }
+        return (w, d, fallback_rot_rad, false);
+    };
+    let flen = fv[0].hypot(fv[1]);
+    if flen < 1e-6 {
+        return (w, d, fallback_rot_rad, false);
+    }
+    let mut fx = fv[0] / flen;
+    let mut fy = fv[1] / flen;
+    // In placed bed records, facing_xy lies along the bed length axis while the family
+    // origin (insert_xy) is shifted toward the headboard end; foot points away from insert_xy.
+    if let Some(ins) = insert_xy {
+        let dot = (ins[0] - center_xy[0]) * fx + (ins[1] - center_xy[1]) * fy;
+        if dot > 0.05 {
+            fx = -fx;
+            fy = -fy;
+        }
+    }
+    // nimer-geom expects bed length along local X (width_m), headboard at -X, foot at +X.
+    (d, w, fy.atan2(fx), true)
+}
+
+#[derive(Clone, Copy)]
+enum PlumbingClampKind {
+    Wc,
+    Basin,
+    Bath,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_plumbing_fixture_pose(
+    kind: PlumbingClampKind,
+    is_plumbing_cat: bool,
+    center_xy: [f64; 2],
+    bb_xy: [f64; 4],
+    w: f64,
+    d: f64,
+    rot_rad: f64,
+    hand_xy: Option<[f64; 2]>,
+    facing_xy: Option<[f64; 2]>,
+    insert_xy: Option<[f64; 2]>,
+) -> Option<(f64, f64, f64, f64, f64, bool)> {
+    if !is_plumbing_cat {
+        return None;
+    }
+    let (mut ncx, mut ncy) = (center_xy[0], center_xy[1]);
+    let (mut nw, mut nd, mut nrot) = (w, d, rot_rad);
+    let mut adjusted = false;
+
+    let front_dir = facing_xy.and_then(|fv| {
+        let flen = fv[0].hypot(fv[1]);
+        if flen < 1e-6 {
+            return None;
+        }
+        let mut fx = fv[0] / flen;
+        let mut fy = fv[1] / flen;
+        if let Some(ins) = insert_xy {
+            // For wall-backed plumbing families, insert_xy sits on the back wall,
+            // so (center - insert_xy) points into the room.
+            let dot = (center_xy[0] - ins[0]) * fx + (center_xy[1] - ins[1]) * fy;
+            if dot < -0.05 {
+                fx = -fx;
+                fy = -fy;
+            }
+        }
+        Some([fx, fy])
+    });
+
+    let anchor_depth =
+        |cx: &mut f64, cy: &mut f64, target_d: f64, fdir: [f64; 2], ins: [f64; 2]| {
+            let proj = (ins[0] - center_xy[0]) * fdir[0] + (ins[1] - center_xy[1]) * fdir[1];
+            if proj.abs() >= 0.05 {
+                // Keep the component along the perpendicular axis unchanged; shift along fdir
+                // so the back edge sits at ins.
+                let shift = proj + target_d * 0.5;
+                *cx += fdir[0] * shift;
+                *cy += fdir[1] * shift;
+            }
+        };
+
+    let anchor_width =
+        |cx: &mut f64, cy: &mut f64, target_w: f64, hdir: [f64; 2], ins: [f64; 2], bb: [f64; 4]| {
+            let hlen = hdir[0].hypot(hdir[1]);
+            if hlen < 1e-6 {
+                return;
+            }
+            let hx = hdir[0] / hlen;
+            let hy = hdir[1] / hlen;
+            let min_p = if hx.abs() >= hy.abs() {
+                bb[0].min(bb[2]) * hx.signum()
+            } else {
+                bb[1].min(bb[3]) * hy.signum()
+            };
+            let max_p = if hx.abs() >= hy.abs() {
+                bb[0].max(bb[2]) * hx.signum()
+            } else {
+                bb[1].max(bb[3]) * hy.signum()
+            };
+            let (lo, hi) = if min_p <= max_p {
+                (min_p, max_p)
+            } else {
+                (max_p, min_p)
+            };
+            let c_p = center_xy[0] * hx + center_xy[1] * hy;
+            let ins_p = ins[0] * hx + ins[1] * hy;
+            let half = target_w * 0.5;
+            if hi - lo > target_w {
+                let target_p = ins_p.clamp(lo + half, hi - half);
+                let delta = target_p - c_p;
+                *cx += hx * delta;
+                *cy += hy * delta;
+            }
+        };
+
+    match kind {
+        PlumbingClampKind::Wc => {
+            if let Some(fdir) = front_dir {
+                // nimer-geom puts WC cistern at local -Y and bowl at +Y; rotating (0, +1) gives (-sin rot, cos rot).
+                nrot = (-fdir[0]).atan2(fdir[1]);
+            }
+            if nw.max(nd) > 0.85 {
+                if let (Some(fdir), Some(ins)) = (front_dir, insert_xy) {
+                    nw = 0.40;
+                    nd = 0.66;
+                    anchor_depth(&mut ncx, &mut ncy, nd, fdir, ins);
+                    if let Some(hv) = hand_xy {
+                        anchor_width(&mut ncx, &mut ncy, nw, hv, ins, bb_xy);
+                    }
+                } else if nw >= nd {
+                    nw = 0.66;
+                    nd = 0.40;
+                } else {
+                    nw = 0.40;
+                    nd = 0.66;
+                }
+                adjusted = true;
+            }
+        }
+        PlumbingClampKind::Basin => {
+            // Accessibility clearance boxes in plumbing families inflate basin depth to ~1.25 m
+            // (and sometimes width to 1.5-2.7 m). Clamp to standard basin proportions and anchor at wall origin.
+            if nd > 0.85 {
+                nd = 0.50;
+                let was_wide = nw > 1.15;
+                if was_wide {
+                    nw = 0.65;
+                }
+                if let (Some(fdir), Some(ins)) = (front_dir, insert_xy) {
+                    anchor_depth(&mut ncx, &mut ncy, nd, fdir, ins);
+                    if was_wide {
+                        if let Some(hv) = hand_xy {
+                            anchor_width(&mut ncx, &mut ncy, nw, hv, ins, bb_xy);
+                        }
+                    }
+                }
+                adjusted = true;
+            }
+        }
+        PlumbingClampKind::Bath => {
+            // Accessibility clearance boxes inflate built-in bath depth from 0.70-0.80 m to ~1.45 m.
+            if nd > 1.15 && (nw >= 1.20 || nd >= 1.35) {
+                nd = 0.75;
+                let was_wide = nw > 2.00;
+                if was_wide {
+                    nw = 1.70;
+                }
+                if let (Some(fdir), Some(ins)) = (front_dir, insert_xy) {
+                    anchor_depth(&mut ncx, &mut ncy, nd, fdir, ins);
+                    if was_wide {
+                        if let Some(hv) = hand_xy {
+                            anchor_width(&mut ncx, &mut ncy, nw, hv, ins, bb_xy);
+                        }
+                    }
+                }
+                adjusted = true;
+            }
+        }
+    }
+    if adjusted || (nrot - rot_rad).abs() > 1e-9 {
+        Some((ncx, ncy, nw, nd, nrot, adjusted))
+    } else {
+        None
+    }
+}
+
 fn extract_oriented_fixture_span_m(
     s2_body: &[u8],
     bb_m: [f64; 6],
@@ -6906,5 +7250,137 @@ mod hebrew_tests {
         assert_eq!(headers[0].eid, 100);
         assert_eq!(headers[1].eid, 101);
         assert_eq!(headers[0].cat, CAT_WALLS);
+    }
+
+    #[test]
+    fn wardrobe_rotation_aligns_local_minus_y_with_door_side() {
+        // Unflipped: facing (+1, 0), insert_xy shifted toward +X -> local -Y must point (+1, 0) (rot=+pi/2).
+        let r1 = resolve_wardrobe_rotation_rad(
+            -std::f64::consts::FRAC_PI_2,
+            [11.932, 20.790],
+            Some([1.0, 0.0]),
+            Some([12.217, 20.771]),
+        );
+        assert!((r1.sin() - 1.0).abs() < 1e-6 && r1.cos().abs() < 1e-6);
+
+        // Flipped in place: facing (0, +1) but insert_xy shifted toward -Y -> local -Y must point (0, -1) (rot=0).
+        let r2 = resolve_wardrobe_rotation_rad(
+            0.0,
+            [13.363, 15.849],
+            Some([0.0, 1.0]),
+            Some([13.344, 15.415]),
+        );
+        assert!(r2.sin().abs() < 1e-6 && (r2.cos() - 1.0).abs() < 1e-6);
+
+        // Fallback without facing_xy flips 0° to pi so local -Y points (+Y).
+        let r3 = resolve_wardrobe_rotation_rad(0.0, [0.0, 0.0], None, None);
+        assert!((r3 - std::f64::consts::PI).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bed_swaps_dims_and_aligns_foot_with_local_plus_x() {
+        // Bed single: raw w=0.90 (headboard width), d=1.95 (length), facing=(+1,0), insert shifted -X (headboard).
+        let (bw1, bd1, rot1, sw1) = resolve_bed_dims_and_rotation_rad(
+            0.90,
+            1.95,
+            -std::f64::consts::FRAC_PI_2,
+            [12.550, 13.844],
+            Some([1.0, 0.0]),
+            Some([12.316, 13.505]),
+        );
+        assert!(sw1);
+        assert!((bw1 - 1.95).abs() < 1e-6);
+        assert!((bd1 - 0.90).abs() < 1e-6);
+        assert!((rot1.cos() - 1.0).abs() < 1e-6 && rot1.sin().abs() < 1e-6);
+
+        // Bed single flipped: facing=(0,+1), insert shifted +Y (headboard) -> foot must point (0,-1) (rot=-pi/2).
+        let (bw2, bd2, rot2, sw2) = resolve_bed_dims_and_rotation_rad(
+            0.90,
+            1.95,
+            0.0,
+            [22.372, 20.999],
+            Some([0.0, 1.0]),
+            Some([22.032, 21.234]),
+        );
+        assert!(sw2);
+        assert!((bw2 - 1.95).abs() < 1e-6);
+        assert!((bd2 - 0.90).abs() < 1e-6);
+        assert!(rot2.cos().abs() < 1e-6 && (rot2.sin() + 1.0).abs() < 1e-6);
+
+        // Bed double: raw w=2.50 (width incl. nightstands), d=1.90 (length) -> length still becomes width_m.
+        let (bw3, bd3, rot3, _) = resolve_bed_dims_and_rotation_rad(
+            2.50,
+            1.90,
+            std::f64::consts::PI,
+            [21.520, 14.364],
+            Some([0.0, -1.0]),
+            Some([21.859, 14.130]),
+        );
+        assert!((bw3 - 1.90).abs() < 1e-6);
+        assert!((bd3 - 2.50).abs() < 1e-6);
+        assert!(rot3.cos().abs() < 1e-6 && (rot3.sin() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plumbing_clearance_boxes_clamp_and_anchor_to_wall_origin() {
+        // Basin with 1.25 m clearance depth and 1.541 m width anchored at south wall y=18.585.
+        let (bcx, bcy, bw, bd, _brot, badj) = normalize_plumbing_fixture_pose(
+            PlumbingClampKind::Basin,
+            true,
+            [12.346, 19.210],
+            [11.575, 18.585, 13.116, 19.835],
+            1.541,
+            1.250,
+            std::f64::consts::PI,
+            Some([-1.0, 0.0]),
+            Some([0.0, -1.0]),
+            Some([12.716, 18.585]),
+        )
+        .unwrap();
+        assert!(badj);
+        assert!((bw - 0.65).abs() < 1e-6);
+        assert!((bd - 0.50).abs() < 1e-6);
+        assert!((bcy - 18.835).abs() < 1e-3);
+        assert!((bcx - 12.716).abs() < 1e-3);
+
+        // Bath with 1.45 m clearance depth anchored at south wall y=16.344.
+        let (_tcx, tcy, tw, td, _trot, tadj) = normalize_plumbing_fixture_pose(
+            PlumbingClampKind::Bath,
+            true,
+            [13.066, 17.069],
+            [12.216, 16.344, 13.916, 17.794],
+            1.700,
+            1.450,
+            0.0,
+            Some([1.0, 0.0]),
+            Some([0.0, 1.0]),
+            Some([13.016, 16.344]),
+        )
+        .unwrap();
+        assert!(tadj);
+        assert!((tw - 1.70).abs() < 1e-6);
+        assert!((td - 0.75).abs() < 1e-6);
+        assert!((tcy - 16.719).abs() < 1e-3);
+
+        // WC with 1.50 x 1.00 m clearance box anchored at west wall x=11.575, bowl facing +X (local +Y).
+        let (wcx, _wcy, ww, wd, wrot, wadj) = normalize_plumbing_fixture_pose(
+            PlumbingClampKind::Wc,
+            true,
+            [12.325, 19.575],
+            [11.575, 19.075, 13.075, 20.075],
+            1.000,
+            1.500,
+            -std::f64::consts::FRAC_PI_2,
+            Some([0.0, -1.0]),
+            Some([1.0, 0.0]),
+            Some([11.575, 19.675]),
+        )
+        .unwrap();
+        assert!(wadj);
+        assert!((ww - 0.40).abs() < 1e-6);
+        assert!((wd - 0.66).abs() < 1e-6);
+        assert!((wcx - 11.905).abs() < 1e-3);
+        // local +Y rotated by wrot is (-sin, cos) == (+1, 0).
+        assert!((-wrot.sin() - 1.0).abs() < 1e-6 && wrot.cos().abs() < 1e-6);
     }
 }
