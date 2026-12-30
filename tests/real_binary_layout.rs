@@ -1303,7 +1303,22 @@ fn move_xy_patches_both_section1_and_section2_bboxes_in_sync() {
     let door = after.elements.iter().find(|e| e.element_id == 551).unwrap();
     let pos = door.line_xy[0];
     assert!((pos[0] - 13.45).abs() < 0.05, "unexpected x={}", pos[0]);
-    assert!((pos[1] - 19.60).abs() < 0.05, "unexpected y={}", pos[1]);
+    // Hosted doors are projected onto the host wall centerline (y=20.1), while
+    // `unprojected_xy` retains the exact patched binary bbox center (y=19.6).
+    assert!(
+        (pos[1] - 20.10).abs() < 0.05,
+        "unexpected projected y={}",
+        pos[1]
+    );
+    let unproj = door
+        .parameters
+        .get("unprojected_xy")
+        .and_then(|v| v.as_array())
+        .expect("unprojected_xy preserved");
+    let ux = unproj[0].as_f64().unwrap();
+    let uy = unproj[1].as_f64().unwrap();
+    assert!((ux - 13.45).abs() < 0.05, "unexpected unprojected x={ux}");
+    assert!((uy - 19.60).abs() < 0.05, "unexpected unprojected y={uy}");
 }
 
 #[test]

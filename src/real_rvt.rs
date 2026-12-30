@@ -204,6 +204,7 @@ pub struct DecodedRealPartition {
     pub text_notes: Vec<CanonicalTextNote>,
     pub spot_elevations: Vec<CanonicalSpotElevation>,
     pub opaque_record_count: usize,
+    pub truncated: bool,
     pub spans: BTreeMap<String, RealRecordSpan>,
 }
 
@@ -705,6 +706,7 @@ fn build_from_s1_headers(
     let mut annotation_headers: Vec<&HeaderInfo> = Vec::new();
     let mut local_datum_eids: BTreeSet<u64> = BTreeSet::new();
     let mut opaque_count = 0usize;
+    let mut truncated = false;
 
     for h in headers {
         if matches!(h.cat, CAT_LEVELS | CAT_ROOMS | CAT_GRIDS) {
@@ -1529,6 +1531,10 @@ fn build_from_s1_headers(
                     el.parameters
                         .insert("is_curtain_panel".into(), serde_json::json!(true));
                 }
+                if s2_placement.as_ref().is_some_and(|p| p.is_mirrored) {
+                    el.parameters
+                        .insert("is_mirrored".into(), serde_json::json!(true));
+                }
                 if let Some(fv) = facing_xy {
                     el.parameters
                         .insert("facing_xy".into(), serde_json::json!(fv));
@@ -1845,8 +1851,16 @@ fn build_from_s1_headers(
                 el.height_m = Some(h_m);
                 el.sill_m = Some((fz0 - level_elev).max(0.0));
                 el.rotation_rad = Some(rot_rad);
-                let poly = [[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]];
-                el.grep = Some(extrude_polygon_prism(&poly, fz0, fz1, mat));
+                if s2_placement.as_ref().is_some_and(|p| p.is_mirrored) {
+                    el.parameters
+                        .insert("is_mirrored".into(), serde_json::json!(true));
+                }
+                if rot_rad.sin().abs() <= 0.01 {
+                    let poly = [[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]];
+                    el.grep = Some(extrude_polygon_prism(&poly, fz0, fz1, mat));
+                } else {
+                    el.grep = None;
+                }
             }
             _ => continue,
         }
@@ -1883,6 +1897,7 @@ fn build_from_s1_headers(
         );
         elements.push(el);
         if elements.len() >= 60_000 {
+            truncated = true;
             break;
         }
     }
@@ -1995,8 +2010,8 @@ fn build_from_s1_headers(
         }
     }
 
-    type WallSegFinal = (String, u64, String, [f64; 2], [f64; 2]);
-    type WallSegByEid<'a> = (&'a str, &'a str, [f64; 2], [f64; 2]);
+    type WallSegFinal = (String, u64, String, [f64; 2], [f64; 2], f64);
+    type WallSegByEid<'a> = (&'a str, &'a str, [f64; 2], [f64; 2], f64);
     let wall_segs_final: Vec<WallSegFinal> = elements
         .iter()
         .filter(|e| {
@@ -2010,30 +2025,100 @@ fn build_from_s1_headers(
                 w.storey_id.clone().unwrap_or_default(),
                 w.line_xy[0],
                 w.line_xy[1],
+                w.thickness_m.unwrap_or(0.20),
             )
         })
         .collect();
-    let wall_segs_by_id: BTreeMap<&str, ([f64; 2], [f64; 2])> = wall_segs_final
+    let wall_segs_by_id: BTreeMap<String, ([f64; 2], [f64; 2])> = wall_segs_final
         .iter()
-        .map(|(wid, _, _, a, b)| (wid.as_str(), (*a, *b)))
+        .map(|(wid, _, _, a, b, _)| (wid.clone(), (*a, *b)))
         .collect();
     let wall_by_eid: BTreeMap<u64, WallSegByEid<'_>> = wall_segs_final
         .iter()
-        .map(|(wid, weid, wsid, a, b)| (*weid, (wid.as_str(), wsid.as_str(), *a, *b)))
+        .map(|(wid, weid, wsid, a, b, wt)| (*weid, (wid.as_str(), wsid.as_str(), *a, *b, *wt)))
         .collect();
-    for el in &mut elements {
+    let opening_orient_score = |a: [f64; 2],
+                                b: [f64; 2],
+                                wt: f64,
+                                hand_xy: Option<[f64; 2]>,
+                                facing_xy: Option<[f64; 2]>,
+                                bbox_dims: Option<(f64, f64, Option<f64>)>|
+     -> (f64, bool) {
+        let wdx = b[0] - a[0];
+        let wdy = b[1] - a[1];
+        let wlen = wdx.hypot(wdy).max(1e-6);
+        let wux = wdx / wlen;
+        let wuy = wdy / wlen;
+        let mut ok = true;
+        let orient_penalty = if let Some([hx, hy]) = hand_xy {
+            let align = (wux * hx + wuy * hy).abs();
+            if align < 0.50 {
+                ok = false;
+            }
+            (1.0 - align) * 0.45
+        } else if let Some([fx, fy]) = facing_xy {
+            let perp = (wux * fx + wuy * fy).abs();
+            if perp > 0.50 {
+                ok = false;
+            }
+            perp * 0.45
+        } else if let Some((odx, ody, _)) = bbox_dims {
+            if odx.max(ody) >= 0.65 && odx.min(ody) <= 0.45 {
+                let (oux, ouy) = if odx >= ody { (1.0, 0.0) } else { (0.0, 1.0) };
+                (1.0 - (wux * oux + wuy * ouy).abs()) * 0.35
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let thin_penalty = if wt < 0.08 { 0.35 } else { 0.0 };
+        (orient_penalty + thin_penalty, ok)
+    };
+    type CurtainPanelItem = (usize, [f64; 2], f64, f64, f64, f64);
+    let mut unhosted_curtain_panels: Vec<(String, CurtainPanelItem)> = Vec::new();
+    for (el_idx, el) in elements.iter_mut().enumerate() {
         if matches!(el.kind, BimElementKind::Door | BimElementKind::Window) {
             if let Some(&pt) = el.line_xy.first() {
+                let hand_xy = el
+                    .parameters
+                    .get("hand_xy")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?]));
+                let facing_xy = el
+                    .parameters
+                    .get("facing_xy")
+                    .and_then(|v| v.as_array())
+                    .and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?]));
+                let bbox_dims = opening_bbox_xy.get(&el.id).copied();
+                let is_curtain_panel = el
+                    .parameters
+                    .get("is_curtain_panel")
+                    .and_then(|v| v.as_bool())
+                    == Some(true);
                 if el.host_id.is_none() {
                     let sid = el.storey_id.as_deref().unwrap_or("");
-                    // Priority 1: binary `h.refs` pointing directly to a host wall on this storey.
+                    // Priority 1: binary `h.refs` pointing directly to a host wall on this storey,
+                    // guarded by distance, orientation sanity, and thin-wall checks.
                     if let Some(orefs) = opening_refs.get(&el.id) {
                         el.host_id = orefs
                             .iter()
                             .filter_map(|r| wall_by_eid.get(r))
-                            .filter(|(_, wsid, _, _)| *wsid == sid)
-                            .map(|(wid, _, a, b)| (*wid, dist_point_to_segment(pt, *a, *b)))
-                            .filter(|(_, d)| *d <= 0.85)
+                            .filter(|(_, wsid, _, _, _)| *wsid == sid)
+                            .filter_map(|(wid, _, a, b, wt)| {
+                                let d = dist_point_to_segment(pt, *a, *b);
+                                let max_d = if *wt < 0.08 { 0.35 } else { 0.85 };
+                                if d > max_d {
+                                    return None;
+                                }
+                                let (penalty, orient_ok) = opening_orient_score(
+                                    *a, *b, *wt, hand_xy, facing_xy, bbox_dims,
+                                );
+                                if !orient_ok && d > 0.15 {
+                                    return None;
+                                }
+                                Some((*wid, d + penalty))
+                            })
                             .min_by(|x, y| {
                                 x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal)
                             })
@@ -2041,46 +2126,21 @@ fn build_from_s1_headers(
                     }
                     // Priority 2: orientation-aware geometric fallback using binary `hand_xy`/`facing_xy`.
                     if el.host_id.is_none() {
-                        let hand_xy = el
-                            .parameters
-                            .get("hand_xy")
-                            .and_then(|v| v.as_array())
-                            .and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?]));
-                        let facing_xy = el
-                            .parameters
-                            .get("facing_xy")
-                            .and_then(|v| v.as_array())
-                            .and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?]));
-                        let bbox_dims = opening_bbox_xy.get(&el.id).copied();
                         el.host_id = wall_segs_final
                             .iter()
-                            .filter(|(_, _, wsid, _, _)| wsid == sid)
-                            .filter_map(|(wid, _, _, a, b)| {
+                            .filter(|(_, _, wsid, _, _, _)| wsid == sid)
+                            .filter_map(|(wid, _, _, a, b, wt)| {
                                 let d = dist_point_to_segment(pt, *a, *b);
-                                if d > 0.65 {
+                                if d > 0.65 || (*wt < 0.08 && d > 0.25) {
                                     return None;
                                 }
-                                let wdx = b[0] - a[0];
-                                let wdy = b[1] - a[1];
-                                let wlen = wdx.hypot(wdy).max(1e-6);
-                                let wux = wdx / wlen;
-                                let wuy = wdy / wlen;
-                                let orient_penalty = if let Some([hx, hy]) = hand_xy {
-                                    (1.0 - (wux * hx + wuy * hy).abs()) * 0.45
-                                } else if let Some([fx, fy]) = facing_xy {
-                                    (wux * fx + wuy * fy).abs() * 0.45
-                                } else if let Some((odx, ody, _)) = bbox_dims {
-                                    if odx.max(ody) >= 0.65 && odx.min(ody) <= 0.45 {
-                                        let (oux, ouy) =
-                                            if odx >= ody { (1.0, 0.0) } else { (0.0, 1.0) };
-                                        (1.0 - (wux * oux + wuy * ouy).abs()) * 0.35
-                                    } else {
-                                        0.0
-                                    }
-                                } else {
-                                    0.0
-                                };
-                                Some((wid, d + orient_penalty))
+                                let (penalty, orient_ok) = opening_orient_score(
+                                    *a, *b, *wt, hand_xy, facing_xy, bbox_dims,
+                                );
+                                if !orient_ok && d > 0.20 {
+                                    return None;
+                                }
+                                Some((wid, d + penalty))
                             })
                             .min_by(|x, y| {
                                 x.1.partial_cmp(&y.1).unwrap_or(std::cmp::Ordering::Equal)
@@ -2088,10 +2148,56 @@ fn build_from_s1_headers(
                             .map(|(wid, _)| wid.clone());
                     }
                 }
+                if el.host_id.is_none() && is_curtain_panel {
+                    let sid = el.storey_id.clone().unwrap_or_default();
+                    let rot = el.rotation_rad.unwrap_or(0.0);
+                    let w_m = el.width_m.unwrap_or(1.20);
+                    let sill = el.sill_m.unwrap_or(0.0);
+                    let h_m = el.height_m.unwrap_or(2.60);
+                    unhosted_curtain_panels.push((sid, (el_idx, pt, rot, w_m, sill, h_m)));
+                }
                 if let Some(hid) = el.host_id.as_deref() {
                     if let Some(&(wa, wb)) = wall_segs_by_id.get(hid) {
-                        let rot = (wb[1] - wa[1]).atan2(wb[0] - wa[0]);
+                        let wdx = wb[0] - wa[0];
+                        let wdy = wb[1] - wa[1];
+                        let wlen_sq = wdx * wdx + wdy * wdy;
+                        let rot = wdy.atan2(wdx);
                         el.rotation_rad = Some(rot);
+                        // Project opening point onto the host wall centerline [wa, wb].
+                        if wlen_sq > 1e-9 {
+                            let t = (((pt[0] - wa[0]) * wdx + (pt[1] - wa[1]) * wdy) / wlen_sq)
+                                .clamp(0.0, 1.0);
+                            let proj = [wa[0] + t * wdx, wa[1] + t * wdy];
+                            let off_m = (pt[0] - proj[0]).hypot(pt[1] - proj[1]);
+                            if off_m > 1e-4 {
+                                el.parameters.insert(
+                                    "unprojected_xy".into(),
+                                    serde_json::json!([pt[0], pt[1]]),
+                                );
+                                el.parameters.insert(
+                                    "projection_offset_m".into(),
+                                    serde_json::json!((off_m * 10000.0).round() / 10000.0),
+                                );
+                                el.line_xy[0] = proj;
+                            }
+                            let wlen = wlen_sq.sqrt();
+                            let nx = -wdy / wlen;
+                            let ny = wdx / wlen;
+                            if let Some([fx, fy]) = facing_xy {
+                                let side = if fx * nx + fy * ny >= 0.0 { 1 } else { -1 };
+                                el.parameters
+                                    .insert("swing_side".into(), serde_json::json!(side));
+                            } else if off_m > 0.02 {
+                                let side = if (pt[0] - proj[0]) * nx + (pt[1] - proj[1]) * ny >= 0.0
+                                {
+                                    1
+                                } else {
+                                    -1
+                                };
+                                el.parameters
+                                    .insert("swing_side".into(), serde_json::json!(side));
+                            }
+                        }
                         if let Some(&(odx, ody, explicit_w)) = opening_bbox_xy.get(&el.id) {
                             let ux = rot.cos().abs();
                             let uy = rot.sin().abs();
@@ -2129,7 +2235,7 @@ fn build_from_s1_headers(
                             .iter()
                             .filter(|&&t| {
                                 let pt = [ea[0] + edx * t, ea[1] + edy * t];
-                                wall_segs_final.iter().any(|(_, _, wsid, wa, wb)| {
+                                wall_segs_final.iter().any(|(_, _, wsid, wa, wb, _)| {
                                     if wsid != sid {
                                         return false;
                                     }
@@ -2181,6 +2287,167 @@ fn build_from_s1_headers(
                             el.line_xy = best_run;
                         }
                     }
+                }
+            }
+        }
+    }
+
+    // Synthesize `CurtainWall` hosts for collinear clusters of unhosted curtain-wall panels
+    // so glass panels never float unhosted as standalone windows.
+    if !unhosted_curtain_panels.is_empty() {
+        let mut by_storey: BTreeMap<String, Vec<CurtainPanelItem>> = BTreeMap::new();
+        for (sid, item) in unhosted_curtain_panels {
+            by_storey.entry(sid).or_default().push(item);
+        }
+        let mut synth_seq = 0u64;
+        for (sid, mut panels) in by_storey {
+            let mut visited = vec![false; panels.len()];
+            panels.sort_by(|a, b| {
+                a.1[0]
+                    .partial_cmp(&b.1[0])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| {
+                        a.1[1]
+                            .partial_cmp(&b.1[1])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            for i in 0..panels.len() {
+                if visited[i] {
+                    continue;
+                }
+                visited[i] = true;
+                let (_, p0, rot0, _, _, _) = panels[i];
+                let (ux, uy) = if rot0.cos().abs() >= rot0.sin().abs() {
+                    (rot0.cos().signum(), 0.0)
+                } else {
+                    (0.0, rot0.sin().signum())
+                };
+                let nx = -uy;
+                let ny = ux;
+                let mut cluster = vec![panels[i]];
+                for j in (i + 1)..panels.len() {
+                    if visited[j] {
+                        continue;
+                    }
+                    let (_, pj, rotj, _, _, _) = panels[j];
+                    let jux = rotj.cos();
+                    let juy = rotj.sin();
+                    let orient_ok = (ux * jux + uy * juy).abs() >= 0.85;
+                    let perp = ((pj[0] - p0[0]) * nx + (pj[1] - p0[1]) * ny).abs();
+                    if orient_ok && perp <= 0.35 {
+                        visited[j] = true;
+                        cluster.push(panels[j]);
+                    }
+                }
+                cluster.sort_by(|a, b| {
+                    let ta = (a.1[0] - p0[0]) * ux + (a.1[1] - p0[1]) * uy;
+                    let tb = (b.1[0] - p0[0]) * ux + (b.1[1] - p0[1]) * uy;
+                    ta.partial_cmp(&tb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                let mut sub_runs: Vec<Vec<CurtainPanelItem>> = Vec::new();
+                for item in cluster {
+                    let t_cur = (item.1[0] - p0[0]) * ux + (item.1[1] - p0[1]) * uy;
+                    if let Some(last_run) = sub_runs.last_mut() {
+                        let prev = last_run.last().unwrap();
+                        let t_prev = (prev.1[0] - p0[0]) * ux + (prev.1[1] - p0[1]) * uy;
+                        let gap = (t_cur - t_prev) - 0.5 * (prev.3 + item.3);
+                        if gap <= 2.5 {
+                            last_run.push(item);
+                            continue;
+                        }
+                    }
+                    sub_runs.push(vec![item]);
+                }
+                for run in sub_runs {
+                    let n = run.len() as f64;
+                    let mean_perp = run
+                        .iter()
+                        .map(|it| (it.1[0] - p0[0]) * nx + (it.1[1] - p0[1]) * ny)
+                        .sum::<f64>()
+                        / n;
+                    let mut t_min = f64::INFINITY;
+                    let mut t_max = f64::NEG_INFINITY;
+                    let mut z_min = f64::INFINITY;
+                    let mut z_max = f64::NEG_INFINITY;
+                    for it in &run {
+                        let t = (it.1[0] - p0[0]) * ux + (it.1[1] - p0[1]) * uy;
+                        t_min = t_min.min(t - it.3 * 0.5);
+                        t_max = t_max.max(t + it.3 * 0.5);
+                        z_min = z_min.min(it.4);
+                        z_max = z_max.max(it.4 + it.5);
+                    }
+                    let wa = [
+                        p0[0] + ux * t_min + nx * mean_perp,
+                        p0[1] + uy * t_min + ny * mean_perp,
+                    ];
+                    let wb = [
+                        p0[0] + ux * t_max + nx * mean_perp,
+                        p0[1] + uy * t_max + ny * mean_perp,
+                    ];
+                    let cw_id = format!("cw-synth-{partition_id}-{sid}-{synth_seq}");
+                    synth_seq += 1;
+                    let cw_eid = 950_000u64 + (partition_id as u64) * 1000 + synth_seq;
+                    let mut params = BTreeMap::new();
+                    params.insert("synthesized_curtain_host".into(), serde_json::json!(true));
+                    params.insert("panel_count".into(), serde_json::json!(run.len()));
+                    let wall_rot = (wb[1] - wa[1]).atan2(wb[0] - wa[0]);
+                    for (el_idx, pt, _, _, _, _) in &run {
+                        let el = &mut elements[*el_idx];
+                        el.host_id = Some(cw_id.clone());
+                        el.rotation_rad = Some(wall_rot);
+                        let wdx = wb[0] - wa[0];
+                        let wdy = wb[1] - wa[1];
+                        let wlen_sq = wdx * wdx + wdy * wdy;
+                        if wlen_sq > 1e-9 {
+                            let t = (((pt[0] - wa[0]) * wdx + (pt[1] - wa[1]) * wdy) / wlen_sq)
+                                .clamp(0.0, 1.0);
+                            let proj = [wa[0] + t * wdx, wa[1] + t * wdy];
+                            let off_m = (pt[0] - proj[0]).hypot(pt[1] - proj[1]);
+                            if off_m > 1e-4 {
+                                el.parameters.insert(
+                                    "unprojected_xy".into(),
+                                    serde_json::json!([pt[0], pt[1]]),
+                                );
+                                el.line_xy[0] = proj;
+                            }
+                        }
+                    }
+                    let _ = &wall_segs_by_id;
+                    elements.push(BimElement {
+                        id: cw_id.clone(),
+                        element_id: cw_eid,
+                        unique_id: format!("uid-{cw_id}"),
+                        kind: BimElementKind::CurtainWall,
+                        category: "OST_CurtainWalls".into(),
+                        name: "Curtain Wall".into(),
+                        storey_id: (!sid.is_empty()).then(|| sid.clone()),
+                        family_symbol_id: None,
+                        family_name: None,
+                        type_name: Some("Curtain Wall".into()),
+                        host_id: None,
+                        structural_role: Some("curtain".into()),
+                        is_external: true,
+                        locked: false,
+                        is_opaque: false,
+                        original_blob_hex: None,
+                        elevation_m: Some(z_min),
+                        height_m: Some((z_max - z_min).max(0.5)),
+                        thickness_m: Some(0.08),
+                        width_m: None,
+                        depth_m: None,
+                        sill_m: None,
+                        rotation_rad: None,
+                        fixture_kind: None,
+                        line_xy: vec![wa, wb],
+                        polygon_xy: Vec::new(),
+                        holes_xy: Vec::new(),
+                        layers: Vec::new(),
+                        riser_count: None,
+                        tread_depth_m: None,
+                        parameters: params,
+                        grep: None,
+                    });
                 }
             }
         }
@@ -2298,6 +2565,7 @@ fn build_from_s1_headers(
         text_notes,
         spot_elevations,
         opaque_record_count: opaque_count,
+        truncated,
         spans,
     })
 }
@@ -2423,6 +2691,7 @@ fn build_from_direct_blocks(
         text_notes: Vec::new(),
         spot_elevations: Vec::new(),
         opaque_record_count: opaque_count,
+        truncated: false,
         spans,
     })
 }
@@ -2684,28 +2953,68 @@ fn scan_section1_headers(
     if data.len() < id_sz + 18 {
         return (out, s2_ranges);
     }
-    let first_rlen = u32::from_le_bytes([
-        data[id_sz],
-        data[id_sz + 1],
-        data[id_sz + 2],
-        data[id_sz + 3],
-    ]) as usize;
-    if !(16..=65_536).contains(&first_rlen) || id_sz + 4 + first_rlen > data.len() {
+    let check_hdr_at = |cand: usize| -> Option<([u8; 4], usize)> {
+        if cand + id_sz + 16 > data.len() {
+            return None;
+        }
+        let eid_i = if is_64bit {
+            i64::from_le_bytes([
+                data[cand],
+                data[cand + 1],
+                data[cand + 2],
+                data[cand + 3],
+                data[cand + 4],
+                data[cand + 5],
+                data[cand + 6],
+                data[cand + 7],
+            ])
+        } else {
+            i32::from_le_bytes([data[cand], data[cand + 1], data[cand + 2], data[cand + 3]]) as i64
+        };
+        if eid_i < 0 {
+            return None;
+        }
+        let rlen = u32::from_le_bytes([
+            data[cand + id_sz],
+            data[cand + id_sz + 1],
+            data[cand + id_sz + 2],
+            data[cand + id_sz + 3],
+        ]) as usize;
+        if !(16..=65_536).contains(&rlen) || cand + id_sz + 4 + rlen > data.len() {
+            return None;
+        }
+        let hm = [
+            data[cand + id_sz + 4],
+            data[cand + id_sz + 5],
+            data[cand + id_sz + 6],
+            data[cand + id_sz + 7],
+        ];
+        if hm[3] != 0 || hm[2] > 8 || (hm[0] == 0 && hm[1] == 0) {
+            return None;
+        }
+        let ta = cand + id_sz + rlen;
+        let tb = cand + id_sz + 4 + rlen;
+        let tail_ok = (ta + 4 <= data.len()
+            && u32::from_le_bytes([data[ta], data[ta + 1], data[ta + 2], data[ta + 3]]) as usize
+                == rlen)
+            || (tb + 4 <= data.len()
+                && u32::from_le_bytes([data[tb], data[tb + 1], data[tb + 2], data[tb + 3]])
+                    as usize
+                    == rlen);
+        tail_ok.then_some((hm, cand))
+    };
+    let lead_limit = data.len().min(65_536).saturating_sub(id_sz + 16);
+    let Some((hdr_magic, start_pos)) =
+        check_hdr_at(0).or_else(|| (1..=lead_limit).find_map(check_hdr_at))
+    else {
         return (out, s2_ranges);
-    }
-    let hdr_magic = [
-        data[id_sz + 4],
-        data[id_sz + 5],
-        data[id_sz + 6],
-        data[id_sz + 7],
-    ];
-    // Confirm this really is a Section 1 header magic (2-byte tag + low variant byte + 0x00).
-    if hdr_magic[3] != 0 || hdr_magic[2] > 8 || (hdr_magic[0] == 0 && hdr_magic[1] == 0) {
-        return (out, s2_ranges);
+    };
+    if start_pos > 16 {
+        s2_ranges.push((0, start_pos));
     }
 
-    let mut pos = 0usize;
-    let mut last_good_end = 0usize;
+    let mut pos = start_pos;
+    let mut last_good_end = start_pos;
     while pos + id_sz + 16 <= data.len() && out.len() < 650_000 {
         let eid_i = if is_64bit {
             i64::from_le_bytes([
@@ -2859,7 +3168,7 @@ fn scan_section1_headers(
             let mut scan = scan_start;
             while let Some(rel) = data[scan..search_limit]
                 .windows(4)
-                .position(|w| w == hdr_magic)
+                .position(|w| w[0..2] == hdr_magic[0..2] && w[3] == 0 && w[2] <= 8)
             {
                 let mpos = scan + rel;
                 if mpos >= id_sz + 4 {
@@ -3351,6 +3660,7 @@ struct S2InstancePlacement {
     insert_xy: Option<[f64; 2]>,
     facing_xy: Option<[f64; 2]>,
     hand_xy: Option<[f64; 2]>,
+    is_mirrored: bool,
 }
 
 fn extract_s2_instance_placement(
@@ -3433,29 +3743,115 @@ fn extract_s2_instance_placement(
             off += 4;
         }
     }
+    // Parse a coherent 12-double Transform block `(basis_x, basis_y, basis_z, origin)`
+    // across `120..s2_body.len().min(1024)`. Verify unit length, pairwise orthogonality,
+    // `|basis_z| ≈ (0, 0, ±1)`, and record `det < 0` mirrored flag.
+    let ref_bb = pl.tight_bb_m.unwrap_or(s1_bb_m);
+    let tf_lim = s2_body.len().min(1024).saturating_sub(96);
+    let mut found_tf = false;
+    let mut fallback_tf: Option<([f64; 2], [f64; 2], bool)> = None;
     let mut o = 120usize;
-    let lim = 300usize.min(s2_body.len().saturating_sub(24));
-    while o <= lim {
-        let vx = read_f64_le(s2_body, o);
-        let vy = read_f64_le(s2_body, o + 8);
-        let vz = read_f64_le(s2_body, o + 16);
-        if vx.is_finite() && vy.is_finite() && vz.is_finite() && vz.abs() < 0.05 {
-            let norm2 = vx * vx + vy * vy + vz * vz;
-            if (norm2 - 1.0).abs() < 1e-4 {
-                let v = [vx, vy];
-                if pl.facing_xy.is_none() {
-                    pl.facing_xy = Some(v);
-                    o += 24;
-                    continue;
-                } else if let Some(fv) = pl.facing_xy {
-                    if (fv[0] * v[0] + fv[1] * v[1]).abs() < 0.15 {
-                        pl.hand_xy = Some(v);
+    while o <= tf_lim {
+        let bx = [
+            read_f64_le(s2_body, o),
+            read_f64_le(s2_body, o + 8),
+            read_f64_le(s2_body, o + 16),
+        ];
+        let by = [
+            read_f64_le(s2_body, o + 24),
+            read_f64_le(s2_body, o + 32),
+            read_f64_le(s2_body, o + 40),
+        ];
+        let bz = [
+            read_f64_le(s2_body, o + 48),
+            read_f64_le(s2_body, o + 56),
+            read_f64_le(s2_body, o + 64),
+        ];
+        let org = [
+            read_f64_le(s2_body, o + 72),
+            read_f64_le(s2_body, o + 80),
+            read_f64_le(s2_body, o + 88),
+        ];
+        let all_fin = bx
+            .iter()
+            .chain(by.iter())
+            .chain(bz.iter())
+            .chain(org.iter())
+            .all(|v| v.is_finite());
+        if all_fin {
+            let nx = (bx[0] * bx[0] + bx[1] * bx[1] + bx[2] * bx[2]).sqrt();
+            let ny = (by[0] * by[0] + by[1] * by[1] + by[2] * by[2]).sqrt();
+            let nz = (bz[0] * bz[0] + bz[1] * bz[1] + bz[2] * bz[2]).sqrt();
+            let unit_ok =
+                (nx - 1.0).abs() < 1e-3 && (ny - 1.0).abs() < 1e-3 && (nz - 1.0).abs() < 1e-3;
+            let z_ok = bz[0].abs() < 0.05 && bz[1].abs() < 0.05 && (bz[2].abs() - 1.0).abs() < 1e-3;
+            if unit_ok && z_ok {
+                let dxy = (bx[0] * by[0] + bx[1] * by[1] + bx[2] * by[2]).abs();
+                let dxz = (bx[0] * bz[0] + bx[1] * bz[1] + bx[2] * bz[2]).abs();
+                let dyz = (by[0] * bz[0] + by[1] * bz[1] + by[2] * bz[2]).abs();
+                if dxy < 1e-3 && dxz < 1e-3 && dyz < 1e-3 {
+                    let det = bx[0] * (by[1] * bz[2] - by[2] * bz[1])
+                        - bx[1] * (by[0] * bz[2] - by[2] * bz[0])
+                        + bx[2] * (by[0] * bz[1] - by[1] * bz[0]);
+                    let ix = ft_to_m(org[0]) - ox;
+                    let iy = ft_to_m(org[1]) - oy;
+                    let iz = ft_to_m(org[2]);
+                    let in_bb = ix >= ref_bb[0] - 0.8
+                        && ix <= ref_bb[3] + 0.8
+                        && iy >= ref_bb[1] - 0.8
+                        && iy <= ref_bb[4] + 0.8
+                        && iz >= ref_bb[2] - 1.0
+                        && iz <= ref_bb[5] + 1.0;
+                    if in_bb {
+                        pl.hand_xy = Some([bx[0], bx[1]]);
+                        pl.facing_xy = Some([by[0], by[1]]);
+                        pl.insert_xy = Some([ix, iy]);
+                        pl.is_mirrored = det < 0.0;
+                        found_tf = true;
                         break;
+                    } else if fallback_tf.is_none()
+                        && org[0].abs() < 50_000.0
+                        && org[1].abs() < 50_000.0
+                        && org[2].abs() < 50_000.0
+                    {
+                        fallback_tf = Some(([bx[0], bx[1]], [by[0], by[1]], det < 0.0));
                     }
                 }
             }
         }
         o += 4;
+    }
+    if !found_tf {
+        if let Some((hx, fy, mir)) = fallback_tf {
+            pl.hand_xy = Some(hx);
+            pl.facing_xy = Some(fy);
+            pl.is_mirrored = mir;
+        } else {
+            let mut o2 = 120usize;
+            let lim2 = 1024usize.min(s2_body.len().saturating_sub(24));
+            while o2 <= lim2 {
+                let vx = read_f64_le(s2_body, o2);
+                let vy = read_f64_le(s2_body, o2 + 8);
+                let vz = read_f64_le(s2_body, o2 + 16);
+                if vx.is_finite() && vy.is_finite() && vz.is_finite() && vz.abs() < 0.05 {
+                    let norm2 = vx * vx + vy * vy + vz * vz;
+                    if (norm2 - 1.0).abs() < 1e-4 {
+                        let v = [vx, vy];
+                        if pl.hand_xy.is_none() {
+                            pl.hand_xy = Some(v);
+                            o2 += 24;
+                            continue;
+                        } else if let Some(hv) = pl.hand_xy {
+                            if (hv[0] * v[0] + hv[1] * v[1]).abs() < 0.15 {
+                                pl.facing_xy = Some(v);
+                                break;
+                            }
+                        }
+                    }
+                }
+                o2 += 4;
+            }
+        }
     }
     pl
 }
@@ -3641,6 +4037,19 @@ fn classify_fixture_with_category(
                 || joined_he.contains("אמבט")
             {
                 "bath".into()
+            } else if joined.contains("tank")
+                || joined.contains("cistern")
+                || joined.contains("rainwater")
+                || joined.contains("water heater")
+                || joined.contains("boiler")
+                || joined.contains("5000l")
+                || joined.contains("1000l")
+                || joined_he.contains("מיכל")
+                || joined_he.contains("מאגר")
+                || joined_he.contains("דוד")
+                || (w.max(d) >= 1.5 && h_m >= 1.2)
+            {
+                "tank".into()
             } else {
                 "toilet".into()
             }
@@ -5995,8 +6404,8 @@ fn resolve_element_storey(
             }
         }
     }
-    if !ref_hits.is_empty() {
-        return ref_hits
+    let (sid, lev) = if !ref_hits.is_empty() {
+        ref_hits
             .into_iter()
             .min_by(|a, b| {
                 (z0 - a.1)
@@ -6004,41 +6413,49 @@ fn resolve_element_storey(
                     .partial_cmp(&(z0 - b.1).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
-            .unwrap();
-    }
-    // Fallback: highest storey whose elevation is <= z0 + 0.55 m (or lowest storey if below all).
-    let (sid, lev) = storey_elevs
-        .iter()
-        .filter(|(_, lz)| *lz <= z0 + 0.55)
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(s, l)| (s.clone(), *l))
-        .unwrap_or_else(|| nearest_storey(storey_elevs, z0));
-    if lev < -0.25
-        && matches!(
-            kind,
-            BimElementKind::Wall
-                | BimElementKind::CurtainWall
-                | BimElementKind::Door
-                | BimElementKind::Window
-                | BimElementKind::Fixture
-                | BimElementKind::Room
-                | BimElementKind::Railing
-                | BimElementKind::Stair
-        )
-    {
+            .unwrap()
+    } else {
+        // Fallback: highest storey whose elevation is <= z0 + 0.55 m (or lowest storey if below all).
+        storey_elevs
+            .iter()
+            .filter(|(_, lz)| *lz <= z0 + 0.55)
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(s, l)| (s.clone(), *l))
+            .unwrap_or_else(|| nearest_storey(storey_elevs, z0))
+    };
+    if matches!(
+        kind,
+        BimElementKind::Wall
+            | BimElementKind::CurtainWall
+            | BimElementKind::Door
+            | BimElementKind::Window
+            | BimElementKind::Fixture
+            | BimElementKind::Room
+            | BimElementKind::Railing
+            | BimElementKind::Stair
+    ) {
+        let is_foundation_name = |name: &str| {
+            let n = name.to_ascii_lowercase();
+            n.contains("foundation")
+                || n.contains("footing")
+                || n.contains("יסוד")
+                || n.contains("כלונס")
+        };
         let nm = storey_names_by_id
             .get(&sid)
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        let is_foundation = nm.contains("foundation")
-            || nm.contains("footing")
-            || nm.contains("יסוד")
-            || nm.contains("כלונס");
-        if is_foundation {
-            if let Some(upper) = storey_elevs
-                .iter()
-                .find(|(_, ulev)| *ulev >= -0.10 && z1 >= *ulev + 0.50)
-            {
+            .map(|s| s.as_str())
+            .unwrap_or("");
+        if is_foundation_name(nm) {
+            if let Some(upper) = storey_elevs.iter().find(|(usid, ulev)| {
+                let unm = storey_names_by_id
+                    .get(usid)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                !is_foundation_name(unm)
+                    && *ulev > lev
+                    && (*ulev - lev) <= 2.0
+                    && z1 >= *ulev + 0.25
+            }) {
                 return upper.clone();
             }
         }
@@ -6236,21 +6653,24 @@ fn extract_level_elevation_ft(body: &[u8], base_off: usize) -> (Option<usize>, f
         }
     }
     let lim = body.len().min(512);
-    for o in 0..lim.saturating_sub(8) {
+    let mut o = 24usize;
+    while o + 8 <= lim {
         if body.len() >= 400 && (160..270).contains(&o) {
+            o = 270;
             continue;
         }
         let v = read_f64_le(body, o);
         let bits = v.to_bits();
         let exp = (bits >> 52) & 0x7FF;
         if (1021..=1032).contains(&exp) && v.is_finite() && (6.0..=300.0).contains(&v.abs()) {
-            let metric_clean = (v * 0.3048 * 100.0 - (v * 0.3048 * 100.0).round()).abs() < 1e-2;
+            let metric_clean = (v * 0.3048 * 100.0 - (v * 0.3048 * 100.0).round()).abs() < 1e-3;
             let imperial_clean = (v * 12.0 - (v * 12.0).round()).abs() < 1e-3;
-            let is_clean = (bits & 0xFFF) == 0 || metric_clean || imperial_clean;
-            if is_clean {
+            let quarter_ft = (v * 4.0 - (v * 4.0).round()).abs() < 1e-6;
+            if metric_clean || imperial_clean || quarter_ft {
                 return (Some(base_off + o), v);
             }
         }
+        o += 2;
     }
     (None, 0.0)
 }
@@ -6380,5 +6800,111 @@ mod hebrew_tests {
         let decoded = extract_rtf_or_utf16_text(rtf).expect("RTF Hebrew decoded");
         assert!(decoded.contains("ממ״ד"), "got: {decoded}");
         assert!(decoded.contains('מ'), "got: {decoded}");
+    }
+
+    #[test]
+    fn transform_12_double_past_300_and_mirrored_flag() {
+        let mut s2 = vec![0u8; 512];
+        // Place a 90-degree rotated, mirrored orthonormal frame at byte 360:
+        // basis_x = (0, 1, 0), basis_y = (1, 0, 0), basis_z = (0, 0, 1) -> det = -1
+        let origin_ft = [m_to_ft(10.0), m_to_ft(20.0), m_to_ft(1.0)];
+        let frame: [f64; 12] = [
+            0.0,
+            1.0,
+            0.0, // basis_x -> hand_xy
+            1.0,
+            0.0,
+            0.0, // basis_y -> facing_xy
+            0.0,
+            0.0,
+            1.0, // basis_z
+            origin_ft[0],
+            origin_ft[1],
+            origin_ft[2],
+        ];
+        for (i, v) in frame.iter().enumerate() {
+            s2[360 + i * 8..368 + i * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let s1_bb_m = [9.0, 19.0, 0.0, 11.0, 21.0, 2.5];
+        let pl = extract_s2_instance_placement(&s2, s1_bb_m, 0.0, 0.0);
+        assert_eq!(pl.hand_xy, Some([0.0, 1.0]));
+        assert_eq!(pl.facing_xy, Some([1.0, 0.0]));
+        assert!(pl.is_mirrored);
+        let ins = pl.insert_xy.expect("origin decoded");
+        assert!((ins[0] - 10.0).abs() < 1e-4 && (ins[1] - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn foundation_guard_overrides_ref_hit_and_relaxed_threshold() {
+        let storey_elevs = vec![("lvl-fnd".to_string(), -0.8), ("lvl-1".to_string(), 0.0)];
+        let mut names = BTreeMap::new();
+        names.insert("lvl-fnd".to_string(), "Foundation".to_string());
+        names.insert("lvl-1".to_string(), "Level 1".to_string());
+        let mut lookup = BTreeMap::new();
+        lookup.insert(101u64, ("lvl-fnd".to_string(), -0.8));
+
+        let (sid, elev) = resolve_element_storey(
+            &[101],
+            -0.8,
+            0.30, // >= 0.0 + 0.25
+            &BimElementKind::Fixture,
+            &storey_elevs,
+            &names,
+            &lookup,
+        );
+        assert_eq!(sid, "lvl-1");
+        assert!((elev - 0.0).abs() < 1e-6);
+
+        // Element fully below the upper floor stays on Foundation.
+        let (sid2, _) = resolve_element_storey(
+            &[101],
+            -0.8,
+            0.10,
+            &BimElementKind::Fixture,
+            &storey_elevs,
+            &names,
+            &lookup,
+        );
+        assert_eq!(sid2, "lvl-fnd");
+    }
+
+    #[test]
+    fn plumbing_tank_not_classified_as_toilet() {
+        let fk = classify_fixture_with_category(
+            &["5000L 3500x900x1860".into()],
+            "Rainwater Tank",
+            "5000L 3500x900x1860",
+            "OST_PlumbingFixtures",
+            CAT_PLUMBING,
+            3.5,
+            0.9,
+            1.86,
+            &BimElementKind::Fixture,
+        );
+        assert_eq!(fk, "tank");
+    }
+
+    #[test]
+    fn scan_section1_resyncs_past_leading_padding_and_variant_byte() {
+        let mut buf = vec![0xAAu8; 32]; // leading non-header bytes
+                                        // Append two 32-bit records with tag `c2 04`, variant bytes 0 and 2.
+        for (eid, variant) in [(100i32, 0u8), (101i32, 2u8)] {
+            let rlen = 24u32;
+            let mut body = vec![0u8; rlen as usize];
+            body[0] = 0xc2;
+            body[1] = 0x04;
+            body[2] = variant;
+            body[3] = 0x00;
+            body[6..10].copy_from_slice(&CAT_WALLS.to_le_bytes());
+            buf.extend_from_slice(&eid.to_le_bytes());
+            buf.extend_from_slice(&rlen.to_le_bytes());
+            buf.extend_from_slice(&body);
+            buf.extend_from_slice(&rlen.to_le_bytes());
+        }
+        let (headers, _s2) = scan_section1_headers(&buf, false, None);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].eid, 100);
+        assert_eq!(headers[1].eid, 101);
+        assert_eq!(headers[0].cat, CAT_WALLS);
     }
 }

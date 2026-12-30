@@ -546,8 +546,21 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                 }
                 elements.push(el);
             }
-            if real_part.survey_offset_m != [0.0, 0.0, 0.0] {
+            if real_part.survey_offset_m != [0.0, 0.0, 0.0] && survey_offset_m == [0.0, 0.0, 0.0] {
                 survey_offset_m = real_part.survey_offset_m;
+            }
+            if real_part.truncated {
+                report_entries.push(FileReportEntry {
+                    code: "partition_element_limit".into(),
+                    severity: "warning".into(),
+                    message_he: format!(
+                        "המקטע '{path}' הגיע למגבלת 60,000 רכיבים וחלק מהרכיבים הנוספים לא נכללו."
+                    ),
+                    message_en: format!(
+                        "Partition '{path}' reached the 60,000-element limit; additional elements were truncated."
+                    ),
+                    element_id: None,
+                });
             }
             opaque_partition_count += real_part.opaque_record_count;
             if real_part.opaque_record_count > 0 {
@@ -1413,6 +1426,24 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
             (sp.elevation_m * 100.0).round() as i64,
         ))
     });
+
+    if walls.is_empty() && (!openings.is_empty() || !fixtures.is_empty()) {
+        report_entries.push(FileReportEntry {
+            code: "no_walls_decoded".into(),
+            severity: "warning".into(),
+            message_he: format!(
+                "לא נמצאו קירות במודל למרות שזוהו {} פתחים ו-{} פריטי ציוד/שלד.",
+                openings.len(),
+                fixtures.len()
+            ),
+            message_en: format!(
+                "No walls were decoded despite {} openings and {} fixtures/structural items.",
+                openings.len(),
+                fixtures.len()
+            ),
+            element_id: None,
+        });
+    }
 
     let file_report = FileReport {
         format: file_ext_hint.to_ascii_lowercase(),
