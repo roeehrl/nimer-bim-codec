@@ -912,3 +912,147 @@ fn elem_table_resync_design_options_brep_rooms_stairs_and_fixtures() {
     );
     assert!(!dec.elements.iter().any(|e| e.element_id == 521));
 }
+
+#[test]
+fn pipe_sleeve_windows_and_coarse_non_brep_room_duplicates_are_dropped() {
+    use nimer_bim_codec::adapters::clip_overlapping_room_boxes;
+    use nimer_bim_codec::db::{BimElement, BimElementKind};
+    use nimer_bim_codec::real_rvt::{
+        decode_real_partition_with_graph, prescan_real_partition_labels, GlobalLabelGraph,
+        CAT_LEVELS, CAT_WINDOWS,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // 1. Real S1 partition with 4-inch pipe sleeve (530) and high-sill vent (531) vs real window (532)
+    let mut s1 = Vec::new();
+    let mut s2 = Vec::new();
+    let mut live_set = BTreeSet::new();
+    for id in [501u64, 530, 531, 532] {
+        live_set.insert(id);
+    }
+    let build_hdr = |eid: u64, cat: i32, refs: &[u64], bb: Option<[f64; 6]>| -> Vec<u8> {
+        let mut h = build_s1_header_64(eid, cat, -1, refs, bb);
+        h[12 + 38..12 + 46].copy_from_slice(&(-1i64).to_le_bytes());
+        h
+    };
+    s1.extend_from_slice(&build_hdr(501, CAT_LEVELS, &[], None));
+    let mut lvl_body = vec![0u8; 460];
+    let len_l = lvl_body.len();
+    lvl_body[len_l - 56..len_l - 48].copy_from_slice(&0.0f64.to_le_bytes());
+    lvl_body[len_l - 24..len_l - 16].copy_from_slice(&1.0f64.to_le_bytes());
+    let u = utf16le_prefixed("Floor 1");
+    lvl_body[16..16 + u.len()].copy_from_slice(&u);
+    s2.extend_from_slice(&build_s2_block_64(501, &lvl_body));
+
+    // Pipe sleeve window (label matches 4'' pipe / צינור כניסת אוויר)
+    s1.extend_from_slice(&build_hdr(
+        530,
+        CAT_WINDOWS,
+        &[501],
+        Some([2.0, 2.0, 0.0, 2.7, 2.2, 2.55]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(
+        530,
+        &utf16le_prefixed("צינור כניסת אוויר"),
+    ));
+    // High-sill small vent (sill=2.22, h=0.35)
+    s1.extend_from_slice(&build_hdr(
+        531,
+        CAT_WINDOWS,
+        &[501],
+        Some([4.0, 2.0, 2.22, 5.0, 2.2, 2.57]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(531, &utf16le_prefixed("Vent")));
+    // Valid window (sill=1.10, h=1.00, w=1.00)
+    s1.extend_from_slice(&build_hdr(
+        532,
+        CAT_WINDOWS,
+        &[501],
+        Some([6.0, 2.0, 1.10, 7.0, 2.2, 2.10]),
+    ));
+    s2.extend_from_slice(&build_s2_block_64(532, &utf16le_prefixed("100/100 Window")));
+
+    let mut payload = s1;
+    payload.extend_from_slice(&[0u8; 32]);
+    payload.extend_from_slice(&s2);
+    let stream = gzip_member_with_custom_trailer(&payload, &[0x01, 0x02, 0x03, 0x04]);
+    let mut graph = GlobalLabelGraph::default();
+    prescan_real_partition_labels(&stream, true, Some(&live_set), &mut graph);
+    let dec = decode_real_partition_with_graph(
+        &stream,
+        "Partitions/0",
+        2026,
+        true,
+        Some(&live_set),
+        Some(&graph),
+    )
+    .expect("decode v0.2.8");
+    assert!(!dec.elements.iter().any(|e| e.element_id == 530));
+    assert!(!dec.elements.iter().any(|e| e.element_id == 531));
+    assert!(dec.elements.iter().any(|e| e.element_id == 532));
+
+    // 2. Non-BRep coarse room box overlapping exact B-Rep room & oversized MEP shaft dropped
+    let mk_room = |id: &str, name: &str, poly: Vec<[f64; 2]>, exact: bool| -> BimElement {
+        let mut parameters = BTreeMap::new();
+        if exact {
+            parameters.insert("exact_brep_polygon".into(), serde_json::json!(true));
+        }
+        BimElement {
+            id: id.into(),
+            element_id: 1,
+            unique_id: id.into(),
+            kind: BimElementKind::Room,
+            category: "OST_Rooms".into(),
+            name: name.into(),
+            storey_id: Some("F4".into()),
+            host_id: None,
+            family_name: None,
+            type_name: None,
+            is_external: false,
+            locked: false,
+            is_opaque: false,
+            thickness_m: None,
+            height_m: Some(2.8),
+            width_m: None,
+            depth_m: None,
+            sill_m: None,
+            elevation_m: None,
+            family_symbol_id: None,
+            original_blob_hex: None,
+            rotation_rad: None,
+            fixture_kind: None,
+            structural_role: None,
+            line_xy: Vec::new(),
+            polygon_xy: poly,
+            holes_xy: Vec::new(),
+            layers: Vec::new(),
+            riser_count: None,
+            tread_depth_m: None,
+            parameters,
+            grep: None,
+        }
+    };
+    let mut rooms = vec![
+        mk_room(
+            "r-exact",
+            "חדר שינה",
+            vec![[0.0, 0.0], [4.0, 0.0], [4.0, 3.0], [0.0, 3.0]],
+            true,
+        ),
+        mk_room(
+            "r-dup",
+            "חדר שינה",
+            vec![[1.0, 0.0], [6.0, 0.0], [6.0, 3.0], [1.0, 3.0]],
+            false,
+        ),
+        mk_room(
+            "r-shaft",
+            "תקשורת",
+            vec![[10.0, 0.0], [16.0, 0.0], [16.0, 6.0], [10.0, 6.0]],
+            false,
+        ),
+    ];
+    clip_overlapping_room_boxes(&mut rooms);
+    let ids: Vec<&str> = rooms.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["r-exact"]);
+}

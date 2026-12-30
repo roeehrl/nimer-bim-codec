@@ -1363,6 +1363,81 @@ pub fn clip_overlapping_room_boxes(elements: &mut Vec<BimElement>) {
             }
         }
 
+        // Pass 1b: on storeys that have exact B-Rep room polygons, drop coarse fallback
+        // AABB room boxes that either heavily overlap exact B-Rep rooms (>= 25% of their area)
+        // or carry a small MEP shaft label with an implausibly large fallback area (> 4.0 m^2).
+        let exact_aabbs: Vec<(usize, [f64; 4])> = elements
+            .iter()
+            .enumerate()
+            .filter(|(idx, el)| {
+                !drop_set.contains(idx)
+                    && matches!(el.kind, BimElementKind::Room)
+                    && el.storey_id.as_deref()
+                        == indices
+                            .first()
+                            .and_then(|&fi| elements[fi].storey_id.as_deref())
+                    && el
+                        .parameters
+                        .get("exact_brep_polygon")
+                        .and_then(|v| v.as_bool())
+                        == Some(true)
+                    && el.polygon_xy.len() >= 3
+            })
+            .map(|(idx, el)| {
+                let mut bx0 = f64::INFINITY;
+                let mut by0 = f64::INFINITY;
+                let mut bx1 = f64::NEG_INFINITY;
+                let mut by1 = f64::NEG_INFINITY;
+                for p in &el.polygon_xy {
+                    bx0 = bx0.min(p[0]);
+                    by0 = by0.min(p[1]);
+                    bx1 = bx1.max(p[0]);
+                    by1 = by1.max(p[1]);
+                }
+                (idx, [bx0, by0, bx1, by1])
+            })
+            .collect();
+        if !exact_aabbs.is_empty() {
+            for &(idx, area) in &sorted {
+                if drop_set.contains(&idx) || area <= 1e-4 {
+                    continue;
+                }
+                if elements[idx]
+                    .parameters
+                    .get("exact_brep_polygon")
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    continue;
+                }
+                let nm = &elements[idx].name;
+                let is_large_shaft = area > 4.0
+                    && ["תקשורת", "חשמל", "פיר", "גז", "הידרנט"]
+                        .iter()
+                        .any(|tok| nm.contains(tok));
+                if is_large_shaft {
+                    drop_set.insert(idx);
+                    continue;
+                }
+                let Some(bb) = rect_bounds_if_aabb(&elements[idx].polygon_xy) else {
+                    continue;
+                };
+                let mut overlap_sum = 0.0;
+                for &(_eidx, ebb) in &exact_aabbs {
+                    let ix0 = bb[0].max(ebb[0]);
+                    let iy0 = bb[1].max(ebb[1]);
+                    let ix1 = bb[2].min(ebb[2]);
+                    let iy1 = bb[3].min(ebb[3]);
+                    if ix1 > ix0 && iy1 > iy0 {
+                        overlap_sum += (ix1 - ix0) * (iy1 - iy0);
+                    }
+                }
+                if overlap_sum.min(area) >= 0.25 * area {
+                    drop_set.insert(idx);
+                }
+            }
+        }
+
         // Pass 2: clip smaller overlapping rooms/shafts out of larger fallback rectangular boxes
         // (never mutate exact B-Rep room polygons).
         for pos_s in 0..sorted.len() {

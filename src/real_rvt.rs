@@ -1006,14 +1006,24 @@ fn build_from_s1_headers(
                     };
                 let raw_h = tz1 - tz0;
                 let raw_max_xy = tdx.max(tdy);
+                let sill_est = tz0 - level_elev;
                 let lbls_low = lbls.join(" ").to_ascii_lowercase();
                 let lbls_he = lbls.join(" ");
                 if h.cat == CAT_WINDOWS
                     && ((raw_h < 0.38 && raw_max_xy < 0.62)
+                        || (sill_est >= 1.95 && raw_h <= 0.45)
                         || lbls_low.contains("sleeve")
+                        || lbls_low.contains("pipe")
+                        || lbls_low.contains("4''")
+                        || lbls_low.contains("8''")
                         || lbls_he.contains("שרוול")
                         || lbls_he.contains("צנרת")
-                        || lbls_he.contains("סינון"))
+                        || lbls_he.contains("סינון")
+                        || lbls_he.contains("צינור")
+                        || lbls_he.contains("כניסת אוויר")
+                        || lbls_he.contains("שחרור אויר")
+                        || lbls_he.contains("שחרור אוויר")
+                        || lbls_he.contains("מעבר מיזוג"))
                 {
                     continue;
                 }
