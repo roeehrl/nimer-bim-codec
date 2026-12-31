@@ -2790,7 +2790,8 @@ fn build_from_s1_headers(
             })
             .map(|(i, _)| i)
             .collect();
-        let snap: Vec<(usize, String, [f64; 2], [f64; 2], f64)> = wall_indices
+        type WallSnap = (usize, String, [f64; 2], [f64; 2], f64);
+        let snap: Vec<WallSnap> = wall_indices
             .iter()
             .map(|&i| {
                 (
