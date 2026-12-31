@@ -1301,7 +1301,11 @@ fn build_from_s1_headers(
             &level_lookup_by_eid,
         );
         if matches!(kind, BimElementKind::Window) {
-            let fam_l = fam_name.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            let fam_l = fam_name
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             // Skip standalone shutter cover families (`Triss_Cover`), never real window families
             // whose type name merely indicates an integrated cover (`..._w Triss_Cover`).
             if fam_l == "triss_cover"
@@ -1379,7 +1383,11 @@ fn build_from_s1_headers(
                         let t = parse_wall_thickness_m(&primary_name)
                             .or_else(|| fam_name.as_deref().and_then(parse_wall_thickness_m))
                             .unwrap_or_else(|| {
-                                if dy > 0.45 { 0.20 } else { dy.clamp(0.05, 0.45) }
+                                if dy > 0.45 {
+                                    0.20
+                                } else {
+                                    dy.clamp(0.05, 0.45)
+                                }
                             });
                         ([x0, cy], [x1, cy], t.clamp(0.05, 0.80))
                     } else {
@@ -1387,7 +1395,11 @@ fn build_from_s1_headers(
                         let t = parse_wall_thickness_m(&primary_name)
                             .or_else(|| fam_name.as_deref().and_then(parse_wall_thickness_m))
                             .unwrap_or_else(|| {
-                                if dx > 0.45 { 0.20 } else { dx.clamp(0.05, 0.45) }
+                                if dx > 0.45 {
+                                    0.20
+                                } else {
+                                    dx.clamp(0.05, 0.45)
+                                }
                             });
                         ([cx, y0], [cx, y1], t.clamp(0.05, 0.80))
                     }
@@ -2317,7 +2329,12 @@ fn build_from_s1_headers(
                 && !rm.name.to_ascii_lowercase().contains("balcony")
                 && !rm.name.to_ascii_lowercase().contains("terrace")
         })
-        .map(|rm| (rm.storey_id.clone().unwrap_or_default(), rm.polygon_xy.clone()))
+        .map(|rm| {
+            (
+                rm.storey_id.clone().unwrap_or_default(),
+                rm.polygon_xy.clone(),
+            )
+        })
         .collect();
     type CurtainPanelItem = (usize, [f64; 2], f64, f64, f64, f64);
     let mut unhosted_curtain_panels: Vec<(String, CurtainPanelItem)> = Vec::new();
@@ -2795,7 +2812,9 @@ fn build_from_s1_headers(
             }
             let ux = dx / len;
             let uy = dy / len;
-            for (end_idx, (pt, dir_x, dir_y)) in [(a, -ux, -uy), (b, ux, uy)].into_iter().enumerate() {
+            for (end_idx, (pt, dir_x, dir_y)) in
+                [(a, -ux, -uy), (b, ux, uy)].into_iter().enumerate()
+            {
                 let mut best_ext: Option<(f64, [f64; 2])> = None;
                 let mut already_joined = false;
                 for &(j, ref osid, oa, ob, oth) in &snap {
@@ -2882,19 +2901,17 @@ fn build_from_s1_headers(
                     &storey_elevs,
                     &storey_names_by_id,
                 ) {
-                    let drop_orphan = dim.storey_id.is_none()
-                        && !storey_elevs.is_empty()
-                        && {
-                            let lo = storey_elevs
-                                .iter()
-                                .map(|(_, z)| *z)
-                                .fold(f64::INFINITY, f64::min);
-                            let hi = storey_elevs
-                                .iter()
-                                .map(|(_, z)| *z)
-                                .fold(f64::NEG_INFINITY, f64::max);
-                            dim.elevation_m < lo - 2.5 || dim.elevation_m > hi + 2.5
-                        };
+                    let drop_orphan = dim.storey_id.is_none() && !storey_elevs.is_empty() && {
+                        let lo = storey_elevs
+                            .iter()
+                            .map(|(_, z)| *z)
+                            .fold(f64::INFINITY, f64::min);
+                        let hi = storey_elevs
+                            .iter()
+                            .map(|(_, z)| *z)
+                            .fold(f64::NEG_INFINITY, f64::max);
+                        dim.elevation_m < lo - 2.5 || dim.elevation_m > hi + 2.5
+                    };
                     if !drop_orphan {
                         dimensions.push(dim);
                     }
@@ -4488,7 +4505,10 @@ fn classify_fixture_with_category(
     }
     if own_low.contains("flat screen")
         || joined.contains("m_tv")
-        || (joined.contains("tv") && !joined.contains("console") && !joined.contains("stand") && !joined.contains("פינת"))
+        || (joined.contains("tv")
+            && !joined.contains("console")
+            && !joined.contains("stand")
+            && !joined.contains("פינת"))
     {
         return "tv".into();
     }
@@ -4645,11 +4665,20 @@ fn classify_fixture_with_category(
         CAT_CASEWORK => {
             if h_m >= 1.75 {
                 "wardrobe".into()
-            } else if joined.contains("vanity") || joined.contains("basin") || joined_he.contains("כיור") {
+            } else if joined.contains("vanity")
+                || joined.contains("basin")
+                || joined_he.contains("כיור")
+            {
                 "vanity_sink".into()
-            } else if joined.contains("tv") || joined.contains("media") || joined_he.contains("מזנון") {
+            } else if joined.contains("tv")
+                || joined.contains("media")
+                || joined_he.contains("מזנון")
+            {
                 "media_console".into()
-            } else if joined.contains("kitchen") || joined_he.contains("מטבח") || joined.contains("counter") {
+            } else if joined.contains("kitchen")
+                || joined_he.contains("מטבח")
+                || joined.contains("counter")
+            {
                 "kitchen_counter".into()
             } else {
                 "cabinet".into()
