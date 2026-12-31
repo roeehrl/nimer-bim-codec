@@ -15,6 +15,10 @@ use flate2::Compression;
 use std::io::{Read, Write};
 
 pub const DEFAULT_PAGE_SIZE: usize = 65_249;
+/// Fixed page stride in multi-page `[MS-CFB]` container streams (`64,896` payload + `353` trailer).
+pub const CFB_PAGE_STRIDE: usize = 65_249;
+pub const CFB_PAGE_PAYLOAD: usize = 64_896;
+pub const CFB_PAGE_TRAILER: usize = 353;
 pub const MAX_INFLATED_BYTES: usize = 768 * 1024 * 1024;
 const PAGED_MAGIC: &[u8; 4] = b"NPGE";
 
@@ -53,6 +57,10 @@ pub struct PagedDeflateStream {
     pub prefix_len: usize,
     pub members: Vec<DeflateMemberSpan>,
     pub inflated: Vec<u8>,
+    /// Unpaged raw stream bytes when `65,249`-byte (`64,896 + 353`) page trailers were stripped.
+    pub unpaged_raw: Option<Vec<u8>>,
+    /// Original `353`-byte page trailers preserved verbatim for round-trip re-framing.
+    pub cfb_page_trailers: Vec<[u8; CFB_PAGE_TRAILER]>,
 }
 
 /// Deterministic IEEE CRC-32 used for paged-stream framing checksums.
@@ -103,11 +111,114 @@ pub fn gzip_header_len(raw: &[u8], pos: usize) -> Option<usize> {
     }
 }
 
+fn gzip_member_valid_crc(buf: &[u8], idx: usize) -> Option<(usize, usize)> {
+    let hlen = gzip_header_len(buf, idx)?;
+    let body_start = idx + hlen;
+    let mut dec = DeflateDecoder::new(&buf[body_start..]);
+    let mut chunk = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let mut complete_eof = false;
+    while chunk.len() < MAX_INFLATED_BYTES {
+        match dec.read(&mut tmp) {
+            Ok(0) => {
+                complete_eof = true;
+                break;
+            }
+            Ok(n) => chunk.extend_from_slice(&tmp[..n]),
+            Err(_) => return None,
+        }
+    }
+    if !complete_eof || chunk.is_empty() {
+        return None;
+    }
+    let deflate_end = body_start + dec.total_in() as usize;
+    if deflate_end + 8 > buf.len() {
+        return None;
+    }
+    let file_crc = u32::from_le_bytes([
+        buf[deflate_end],
+        buf[deflate_end + 1],
+        buf[deflate_end + 2],
+        buf[deflate_end + 3],
+    ]);
+    let file_isize = u32::from_le_bytes([
+        buf[deflate_end + 4],
+        buf[deflate_end + 5],
+        buf[deflate_end + 6],
+        buf[deflate_end + 7],
+    ]);
+    if crc32_ieee(&chunk) == file_crc && (chunk.len() as u32) == file_isize {
+        Some((deflate_end + 8, chunk.len()))
+    } else {
+        None
+    }
+}
+
+/// Strip fixed `353`-byte trailers embedded every `65,249` bytes (`64,896` payload + `353` trailer)
+/// when a `[MS-CFB]` stream uses paged framing. Returns `Some((unpaged, trailers))` only when a
+/// member crossing a page boundary passes GZIP CRC-32 + ISIZE in `unpaged` while failing in `raw`.
+pub fn detect_and_unpage_cfb_stream(raw: &[u8]) -> Option<(Vec<u8>, Vec<[u8; CFB_PAGE_TRAILER]>)> {
+    if raw.len() < CFB_PAGE_STRIDE || raw.starts_with(PAGED_MAGIC) {
+        return None;
+    }
+    let page_count = raw.len() / CFB_PAGE_STRIDE;
+    let rem = raw.len() - page_count * CFB_PAGE_STRIDE;
+    let mut unpaged = Vec::with_capacity(page_count * CFB_PAGE_PAYLOAD + rem);
+    let mut trailers = Vec::with_capacity(page_count);
+    for k in 0..page_count {
+        let base = k * CFB_PAGE_STRIDE;
+        unpaged.extend_from_slice(&raw[base..base + CFB_PAGE_PAYLOAD]);
+        let mut tr = [0u8; CFB_PAGE_TRAILER];
+        tr.copy_from_slice(&raw[base + CFB_PAGE_PAYLOAD..base + CFB_PAGE_STRIDE]);
+        trailers.push(tr);
+    }
+    if rem > 0 {
+        unpaged.extend_from_slice(&raw[page_count * CFB_PAGE_STRIDE..]);
+    }
+
+    // Find a `1F 8B 08` member in `unpaged` that spans across a `64,896`-byte page boundary.
+    let mut pos = 0usize;
+    let scan_limit = unpaged.len().saturating_sub(18);
+    while pos <= scan_limit {
+        let Some(rel) = unpaged[pos..unpaged.len()]
+            .windows(3)
+            .position(|w| w == [0x1F, 0x8B, 0x08])
+        else {
+            break;
+        };
+        let idx = pos + rel;
+        if let Some((end, _)) = gzip_member_valid_crc(&unpaged, idx) {
+            let start_page = idx / CFB_PAGE_PAYLOAD;
+            let end_page = end.saturating_sub(1) / CFB_PAGE_PAYLOAD;
+            if end_page > start_page {
+                let raw_idx = idx + start_page * CFB_PAGE_TRAILER;
+                if gzip_member_valid_crc(raw, raw_idx).is_none() {
+                    return Some((unpaged, trailers));
+                }
+                // If `raw` already has a valid CRC-32 crossing the page boundary, it is unpaged.
+                return None;
+            }
+            pos = end;
+        } else {
+            pos = idx + 1;
+        }
+    }
+    None
+}
+
 /// Decode a multi-member `1F 8B 08` raw-DEFLATE stream (with arbitrary leading prefix and
-/// non-standard inter-member trailers/spacers). Stops cleanly at `max_inflated` bytes so
-/// huge containers stay bounded in memory.
+/// non-standard inter-member trailers/spacers). Transparently strips `65,249`-byte
+/// (`64,896 + 353`) `[MS-CFB]` page trailers when detected via CRC-32 verification.
+/// Stops cleanly at `max_inflated` bytes so huge containers stay bounded in memory.
 pub fn decode_multi_member_deflate(raw: &[u8], max_inflated: usize) -> Option<PagedDeflateStream> {
     let cap = max_inflated.min(MAX_INFLATED_BYTES);
+    if let Some((unpaged, trailers)) = detect_and_unpage_cfb_stream(raw) {
+        let mut stream = decode_multi_member_deflate_inner(&unpaged, cap, false)
+            .or_else(|| decode_multi_member_deflate_inner(&unpaged, cap, true))?;
+        stream.unpaged_raw = Some(unpaged);
+        stream.cfb_page_trailers = trailers;
+        return Some(stream);
+    }
     // Strict pass first so inter-member trailers containing accidental 1F 8B 08 bytes never inject
     // partial garbage chunks into modern multi-member streams (preserving clean EOF + patchability).
     if let Some(strict) = decode_multi_member_deflate_inner(raw, cap, false) {
@@ -203,14 +314,18 @@ fn decode_multi_member_deflate_inner(
         prefix_len,
         members,
         inflated,
+        unpaged_raw: None,
+        cfb_page_trailers: Vec::new(),
     })
 }
 
 /// Re-encode a multi-member `1F 8B 08` raw-DEFLATE stream after applying sorted,
 /// non-overlapping byte-range edits `(start, end, replacement)` in inflated space.
 ///
-/// Untouched members are copied **bit-for-bit** from `orig_raw`, preserving both their
-/// exact compressed bitstreams and any original inter-member trailers/spacers.
+/// Untouched members are copied **bit-for-bit** from the unpaged source stream, preserving
+/// both their exact compressed bitstreams and any original inter-member trailers/spacers.
+/// When the input stream was `65,249`-byte (`64,896 + 353`) paged, the output is re-framed
+/// back into `64,896`-byte payload slices with `353`-byte trailers.
 pub fn reencode_multi_member_deflate(
     orig: &PagedDeflateStream,
     orig_raw: &[u8],
@@ -219,11 +334,12 @@ pub fn reencode_multi_member_deflate(
     if edits.is_empty() {
         return Ok(orig_raw.to_vec());
     }
+    let src_raw = orig.unpaged_raw.as_deref().unwrap_or(orig_raw);
     let mut sorted = edits.to_vec();
     sorted.sort_by_key(|(s, e, _)| (*s, *e));
 
-    let mut out = Vec::with_capacity(orig_raw.len() + 256);
-    out.extend_from_slice(&orig_raw[..orig.prefix_len]);
+    let mut out = Vec::with_capacity(src_raw.len() + 256);
+    out.extend_from_slice(&src_raw[..orig.prefix_len]);
 
     let mut edit_idx = 0usize;
     for m in &orig.members {
@@ -237,7 +353,7 @@ pub fn reencode_multi_member_deflate(
             j += 1;
         }
         if overlapping.is_empty() {
-            out.extend_from_slice(&orig_raw[m.raw_start..m.raw_end]);
+            out.extend_from_slice(&src_raw[m.raw_start..m.raw_end]);
             continue;
         }
         if !m.complete_eof {
@@ -265,7 +381,7 @@ pub fn reencode_multi_member_deflate(
         }
 
         // Preserve original GZIP header bytes and trailer spacer bytes; re-compress raw DEFLATE.
-        let header = &orig_raw[m.raw_start..m.raw_start + m.header_len];
+        let header = &src_raw[m.raw_start..m.raw_start + m.header_len];
         let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&patched)
             .map_err(|e| BimError::corrupt_stream(format!("deflate encode error: {e}")))?;
@@ -289,11 +405,33 @@ pub fn reencode_multi_member_deflate(
                 let isize_le = (patched.len() as u32).to_le_bytes();
                 out.extend_from_slice(&crc.to_le_bytes());
                 out.extend_from_slice(&isize_le);
-                out.extend_from_slice(&orig_raw[m.raw_deflate_end + 8..m.raw_end]);
+                out.extend_from_slice(&src_raw[m.raw_deflate_end + 8..m.raw_end]);
             } else {
-                out.extend_from_slice(&orig_raw[m.raw_deflate_end..m.raw_end]);
+                out.extend_from_slice(&src_raw[m.raw_deflate_end..m.raw_end]);
             }
         }
+    }
+
+    if orig.unpaged_raw.is_some() {
+        let mut framed =
+            Vec::with_capacity(out.len() + (out.len() / CFB_PAGE_PAYLOAD + 1) * CFB_PAGE_TRAILER);
+        let full_pages = out.len() / CFB_PAGE_PAYLOAD;
+        let last_tr = orig
+            .cfb_page_trailers
+            .last()
+            .copied()
+            .unwrap_or([0u8; CFB_PAGE_TRAILER]);
+        for k in 0..full_pages {
+            let start = k * CFB_PAGE_PAYLOAD;
+            framed.extend_from_slice(&out[start..start + CFB_PAGE_PAYLOAD]);
+            let tr = orig.cfb_page_trailers.get(k).copied().unwrap_or(last_tr);
+            framed.extend_from_slice(&tr);
+        }
+        let tail_start = full_pages * CFB_PAGE_PAYLOAD;
+        if tail_start < out.len() {
+            framed.extend_from_slice(&out[tail_start..]);
+        }
+        return Ok(framed);
     }
 
     Ok(out)
@@ -518,4 +656,56 @@ pub fn inflate_raw_deflate(bytes: &[u8]) -> BimResult<Vec<u8>> {
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unpage_and_reencode_cfb_65249_stream_roundtrip() {
+        // Synthesize incompressible-ish bytes so compressed payload spans > 2 pages (> 130 KB).
+        let mut payload = vec![0u8; 220_000];
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for b in &mut payload {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *b = (state >> 33) as u8;
+        }
+        let mut gz_enc = GzEncoder::new(Vec::new(), Compression::default());
+        gz_enc.write_all(&payload).unwrap();
+        let gz = gz_enc.finish().unwrap();
+        assert!(gz.len() > CFB_PAGE_PAYLOAD * 2);
+
+        let mut unpaged_stream = Vec::with_capacity(8 + gz.len());
+        unpaged_stream.extend_from_slice(&[0u8; 8]);
+        unpaged_stream.extend_from_slice(&gz);
+
+        // Unpaged stream must NOT trigger false unpaging.
+        assert!(detect_and_unpage_cfb_stream(&unpaged_stream).is_none());
+
+        // Wrap into fixed 65,249-byte pages (64,896 payload + 353 trailer).
+        let mut paged = Vec::new();
+        let full_pages = unpaged_stream.len() / CFB_PAGE_PAYLOAD;
+        for k in 0..full_pages {
+            let s = k * CFB_PAGE_PAYLOAD;
+            paged.extend_from_slice(&unpaged_stream[s..s + CFB_PAGE_PAYLOAD]);
+            paged.extend_from_slice(&vec![(0xA0u8).wrapping_add(k as u8); CFB_PAGE_TRAILER]);
+        }
+        paged.extend_from_slice(&unpaged_stream[full_pages * CFB_PAGE_PAYLOAD..]);
+
+        let decoded = decode_multi_member_deflate(&paged, MAX_INFLATED_BYTES).unwrap();
+        assert!(decoded.unpaged_raw.is_some());
+        assert_eq!(decoded.cfb_page_trailers.len(), full_pages);
+        assert_eq!(decoded.inflated, payload);
+
+        // Patch bytes crossing the first page's inflated area and verify round-trip re-decode.
+        let edits = vec![(16, 20, b"TEST".to_vec())];
+        let reencoded = reencode_multi_member_deflate(&decoded, &paged, &edits).unwrap();
+        let redecoded = decode_multi_member_deflate(&reencoded, MAX_INFLATED_BYTES).unwrap();
+        let mut expected = payload;
+        expected[16..20].copy_from_slice(b"TEST");
+        assert_eq!(redecoded.inflated, expected);
+    }
 }

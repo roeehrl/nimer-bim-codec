@@ -407,6 +407,19 @@ pub fn finalize_global_label_graph(graph: &mut GlobalLabelGraph) {
     }
 }
 
+/// Identify auxiliary ceiling reference datum planes (`Ceiling`, `תקרה`, `הנמכת תקרה`)
+/// that are not building storeys and must not capture upper-floor walls or rooms.
+pub(crate) fn is_auxiliary_ceiling_datum_name(name: &str) -> bool {
+    let t = normalize_hebrew_bim_text(name).trim().to_ascii_lowercase();
+    t == "ceiling"
+        || t.starts_with("ceiling ")
+        || t.ends_with(" ceiling")
+        || t == "תקרה"
+        || t.starts_with("הנמכת תקרה")
+        || t.starts_with("t.o. ceiling")
+        || t.starts_with("b.o. ceiling")
+}
+
 /// Pass 1: collect clean UTF-16LE labels, category/type indices, binary parameters, view names,
 /// and `ElemTable`-validated header references from a partition stream, then immediately drop the
 /// inflated buffer to keep memory bounded.
@@ -508,6 +521,13 @@ pub fn prescan_real_partition_labels(
         if matches!(h.cat, CAT_LEVELS | CAT_ROOMS | CAT_GRIDS) {
             graph.datum_eids.insert(h.eid);
             if h.cat == CAT_LEVELS && h.owner_view_is_none && (is_64bit || h.class_tag != -32768) {
+                if is_64bit {
+                    if let Some(live) = valid_eids.filter(|s| s.len() >= 64) {
+                        if !live.contains(&h.eid) {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(&(bs, be)) = blocks_by_eid.get(&h.eid) {
                     if be.saturating_sub(bs) >= 400 {
                         let own_lbls: Vec<String> = graph
@@ -525,6 +545,9 @@ pub fn prescan_real_partition_labels(
                         {
                             let (_, elev_ft) = extract_level_elevation_ft(&data[bs..be], bs);
                             let name = own_lbls.into_iter().next().unwrap_or_default();
+                            if is_auxiliary_ceiling_datum_name(&name) {
+                                continue;
+                            }
                             graph
                                 .level_elev_m_by_eid
                                 .insert(h.eid, (name, ft_to_m(elev_ft)));
@@ -621,10 +644,15 @@ fn build_from_s1_headers(
 ) -> Option<DecodedRealPartition> {
     // Index Section 2 body blocks by element id for O(1) lookup, isolating parameter schema definitions.
     let mut blocks_by_eid: BTreeMap<u64, (usize, usize, usize, usize)> = BTreeMap::new();
+    let mut all_body_spans_by_eid: BTreeMap<u64, Vec<(usize, usize)>> = BTreeMap::new();
     let mut labels_by_eid: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     let mut local_param_def_eids: BTreeSet<u64> = BTreeSet::new();
     for &(eid, fstart, bstart, bend, fend) in blocks {
         blocks_by_eid.insert(eid, (fstart, bstart, bend, fend));
+        all_body_spans_by_eid
+            .entry(eid)
+            .or_default()
+            .push((bstart, bend));
         let body = &data[bstart..bend];
         let raw_strs = extract_utf16_strings(body, 2, 128);
         let lbls = extract_clean_labels(body);
@@ -757,6 +785,13 @@ fn build_from_s1_headers(
             if !h.owner_view_is_none || (!is_64bit && h.class_tag == -32768) {
                 continue;
             }
+            if is_64bit {
+                if let Some(live) = valid_eids.filter(|s| s.len() >= 64) {
+                    if !live.contains(&h.eid) {
+                        continue;
+                    }
+                }
+            }
             if let Some(&(_, bs, be, _)) = blocks_by_eid.get(&h.eid) {
                 if be.saturating_sub(bs) < 400 {
                     continue;
@@ -784,6 +819,9 @@ fn build_from_s1_headers(
                 .into_iter()
                 .next()
                 .unwrap_or_else(|| format!("Level {}", levels.len() + 1));
+            if is_auxiliary_ceiling_datum_name(&lbl) {
+                continue;
+            }
             let (f64_off, elev_ft) = blocks_by_eid
                 .get(&h.eid)
                 .map(|&(_, bs, be, _)| extract_level_elevation_ft(&data[bs..be], bs))
@@ -928,11 +966,30 @@ fn build_from_s1_headers(
         }
     }
     levels.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
+    let norm_lvl_key = |s: &str| normalize_hebrew_bim_text(s).trim().to_ascii_lowercase();
+    let mut lvl_votes: BTreeMap<(String, i64), usize> = BTreeMap::new();
+    for lv in &levels {
+        let key = (norm_lvl_key(&lv.1), (lv.2 * 20.0).round() as i64);
+        *lvl_votes.entry(key).or_insert(0) += 1;
+    }
+    let vote_of = |name: &str, elev: f64| -> usize {
+        lvl_votes
+            .get(&(norm_lvl_key(name), (elev * 20.0).round() as i64))
+            .copied()
+            .unwrap_or(0)
+    };
     let mut dedup_levels: Vec<(u64, String, f64, Option<usize>)> = Vec::new();
     for lv in levels {
         let is_generic = is_generic_level_name(&lv.1);
-        if let Some(existing) = dedup_levels.iter_mut().find(|e| (e.2 - lv.2).abs() <= 0.18) {
-            if is_generic_level_name(&existing.1) && !is_generic {
+        let lv_norm = norm_lvl_key(&lv.1);
+        if let Some(existing) = dedup_levels.iter_mut().find(|e| {
+            let dz = (e.2 - lv.2).abs();
+            dz <= 0.18 || (!is_generic && norm_lvl_key(&e.1) == lv_norm && dz <= 0.45)
+        }) {
+            let ex_gen = is_generic_level_name(&existing.1);
+            let lv_votes_n = vote_of(&lv.1, lv.2);
+            let ex_votes_n = vote_of(&existing.1, existing.2);
+            if lv_votes_n > ex_votes_n || (lv_votes_n == ex_votes_n && ex_gen && !is_generic) {
                 *existing = lv;
             }
         } else {
@@ -1602,9 +1659,32 @@ fn build_from_s1_headers(
                     (eh, _) => eh,
                 };
                 let h_m = raw_h_choice.unwrap_or(raw_h).max(0.35).clamp(0.35, 5.0);
+                // Sill priority: instance BIP -> placement-struct sill (windows) -> type BIP ->
+                // family BIP (single value) -> bbox base.
+                // Observed layout on 64-bit window instance bodies: a non-zero u16 tag at
+                // `+115`, four zero bytes at `+117`, then the sill offset from the host level
+                // as an `f64` in feet at `+121`. Every instance whose sill BIP tuple is present
+                // carries the identical value in this slot, so it is used when the tuple is absent.
+                // The element may carry several Section 2 bodies; every body of this element is
+                // checked for the tag layout (largest first).
+                let placement_sill = if matches!(kind, BimElementKind::Window) && is_64bit {
+                    all_body_spans_by_eid
+                        .get(&h.eid)
+                        .and_then(|spans| extract_64bit_window_placement_sill_m(data, spans))
+                } else {
+                    None
+                };
                 let sill = inst_params
                     .as_ref()
                     .and_then(|pm| pm.first_m(BIP_SILL_HEIGHT, 0.0, 4.0))
+                    .or(placement_sill)
+                    .or_else(|| type_params.and_then(|pm| pm.first_m(BIP_SILL_HEIGHT, 0.0, 4.0)))
+                    .or_else(|| {
+                        fam_params_list.iter().find_map(|pm| {
+                            let all = pm.all_m(BIP_SILL_HEIGHT, 0.0, 4.0);
+                            (all.len() == 1).then(|| all[0])
+                        })
+                    })
                     .unwrap_or_else(|| (tz0 - level_elev).max(0.0));
                 if bin_inst_w.is_some()
                     || bin_type_w.is_some()
@@ -4533,6 +4613,15 @@ fn classify_fixture_with_category(
     {
         return "rug".into();
     }
+    // Wall-mounted clothes-drying racks must be classified as shelf accessories before washer.
+    if joined_he.contains("מתלה")
+        || joined.contains("drying rack")
+        || joined.contains("clothes rack")
+        || joined.contains("clothesline")
+        || (joined_he.contains("כביסה") && h_m <= 0.28)
+    {
+        return "shelf".into();
+    }
     // Washing machines / laundry closets must be detected before toilets/wc.
     if joined.contains("wash-dry")
         || joined.contains("washer")
@@ -4643,6 +4732,11 @@ fn classify_fixture_with_category(
                 || joined.contains("boiler")
                 || joined.contains("5000l")
                 || joined.contains("1000l")
+                || joined.contains("pf_dud")
+                || joined.contains("_dud")
+                || joined
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|tok| tok == "dud")
                 || joined_he.contains("מיכל")
                 || joined_he.contains("מאגר")
                 || joined_he.contains("דוד")
@@ -4657,6 +4751,12 @@ fn classify_fixture_with_category(
                 || joined_he.contains("שירותים")
             {
                 "toilet".into()
+            } else if ((0.10..=0.38).contains(&h_m)
+                && (0.35..=1.35).contains(&w.max(d))
+                && (0.28..=0.78).contains(&w.min(d)))
+                || (joined.contains("kohler") && h_m <= 0.42)
+            {
+                "kitchen_sink".into()
             } else if h_m >= 0.35 && w.max(d) <= 1.0 {
                 "basin".into()
             } else {
@@ -6737,6 +6837,146 @@ fn extract_dimension_chain_m(
     })
 }
 
+/// Extract short 1-to-12-character UTF-16LE grid bubble labels (`"A".."F"`, `"1".."10"`, Hebrew).
+/// Prefers labels repeated in the leading Section 2 header fields over single occurrences.
+fn extract_grid_bubble_label(s2: &[u8]) -> Option<String> {
+    let lim = s2.len().min(320);
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    let mut o = 0usize;
+    while o + 6 <= lim {
+        let slen = u32::from_le_bytes([s2[o], s2[o + 1], s2[o + 2], s2[o + 3]]) as usize;
+        if (1..=12).contains(&slen) && o + 4 + slen * 2 <= s2.len() {
+            let slice = &s2[o + 4..o + 4 + slen * 2];
+            let mut ok = true;
+            let mut has_alnum = false;
+            let mut units = Vec::with_capacity(slen);
+            for c in slice.chunks_exact(2) {
+                let u = u16::from_le_bytes([c[0], c[1]]);
+                let is_ok = matches!(
+                    u,
+                    0x0020 | 0x0022 | 0x0027 | 0x002D..=0x0039 | 0x0041..=0x005A | 0x0061..=0x007A
+                ) || (0x05D0..=0x05EA).contains(&u);
+                if !is_ok {
+                    ok = false;
+                    break;
+                }
+                if matches!(u, 0x0030..=0x0039 | 0x0041..=0x005A | 0x0061..=0x007A)
+                    || (0x05D0..=0x05EA).contains(&u)
+                {
+                    has_alnum = true;
+                }
+                units.push(u);
+            }
+            if ok && has_alnum {
+                if let Ok(s) = String::from_utf16(&units) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && !is_datum_head_label(trimmed) {
+                        if let Some((_, cnt)) = counts.iter_mut().find(|(prev, _)| prev == trimmed)
+                        {
+                            *cnt += 1;
+                        } else {
+                            counts.push((trimmed.to_string(), 1));
+                        }
+                        o += 4 + slen * 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        o += 1;
+    }
+    counts
+        .iter()
+        .find(|(_, c)| *c >= 2)
+        .or_else(|| counts.first())
+        .map(|(s, _)| s.clone())
+}
+
+/// Extract a parametric 2D line `(origin_ft: [f64; 3], dir: [f64; 3])` and optional `[u0, u1]`
+/// extent stored in `CAT_GRIDS` Section 2 records (`[u0, z0, u1, z1]` + tag `0x01|0x02` + origin + dir).
+fn extract_grid_parametric_line_m(
+    s2: &[u8],
+    ox: f64,
+    oy: f64,
+    median_xy: Option<(f64, f64)>,
+) -> Option<([f64; 2], [f64; 2])> {
+    let start = 64usize.min(s2.len());
+    let lim = s2.len().min(2048).saturating_sub(48);
+    let ok_coord = |v: f64| -> bool {
+        v.is_finite()
+            && v.abs() < 50_000.0
+            && (v.abs() < 1e-8 || (975..=1042).contains(&((v.to_bits() >> 52) & 0x7FF)))
+    };
+    let mut o = start;
+    while o <= lim {
+        let ox_f = read_f64_le(s2, o);
+        let oy_f = read_f64_le(s2, o + 8);
+        let oz_f = read_f64_le(s2, o + 16);
+        let dx = read_f64_le(s2, o + 24);
+        let dy = read_f64_le(s2, o + 32);
+        let dz = read_f64_le(s2, o + 40);
+        if ok_coord(ox_f)
+            && ok_coord(oy_f)
+            && oz_f.is_finite()
+            && oz_f.abs() < 5_000.0
+            && dx.is_finite()
+            && dy.is_finite()
+            && dz.is_finite()
+            && ((dx * dx + dy * dy) - 1.0).abs() < 1e-4
+            && dz.abs() < 1e-4
+        {
+            let mut u_span: Option<(f64, f64)> = None;
+            if o >= 33 && matches!(s2[o - 1], 1 | 2) {
+                let u0_ft = read_f64_le(s2, o - 33);
+                let u1_ft = read_f64_le(s2, o - 17);
+                if u0_ft.is_finite()
+                    && u1_ft.is_finite()
+                    && u0_ft.abs() < 50_000.0
+                    && u1_ft.abs() < 50_000.0
+                    && (u1_ft - u0_ft) >= 3.28
+                {
+                    u_span = Some((u0_ft, u1_ft));
+                }
+            }
+            let (p0_raw, p1_raw) = if let Some((u0_ft, u1_ft)) = u_span {
+                (
+                    [ft_to_m(ox_f + u0_ft * dx), ft_to_m(oy_f + u0_ft * dy)],
+                    [ft_to_m(ox_f + u1_ft * dx), ft_to_m(oy_f + u1_ft * dy)],
+                )
+            } else {
+                let omx = ft_to_m(ox_f);
+                let omy = ft_to_m(oy_f);
+                let span = 50.0;
+                (
+                    [omx - span * dx, omy - span * dy],
+                    [omx + span * dx, omy + span * dy],
+                )
+            };
+            let near = median_xy.is_none_or(|(mx, my)| {
+                let sx = p1_raw[0] - p0_raw[0];
+                let sy = p1_raw[1] - p0_raw[1];
+                let slen_sq = sx * sx + sy * sy;
+                let t = if slen_sq > 1e-9 {
+                    (((mx - p0_raw[0]) * sx + (my - p0_raw[1]) * sy) / slen_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let px = p0_raw[0] + t * sx;
+                let py = p0_raw[1] + t * sy;
+                (mx - px).hypot(my - py) <= 500.0
+            });
+            if near {
+                return Some((
+                    [p0_raw[0] - ox, p0_raw[1] - oy],
+                    [p1_raw[0] - ox, p1_raw[1] - oy],
+                ));
+            }
+        }
+        o += 1;
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_grid_line_m(
     eid: u64,
@@ -6748,77 +6988,86 @@ fn extract_grid_line_m(
     median_xy: Option<(f64, f64)>,
     own_lbls: Option<&Vec<String>>,
 ) -> Option<CanonicalGrid> {
+    let (start_xy, end_xy) =
+        if let Some(pair) = extract_grid_parametric_line_m(s2, ox, oy, median_xy) {
+            pair
+        } else {
+            let mut pts: Vec<[f64; 2]> = Vec::new();
+            let lim = s2.len().min(4096).saturating_sub(24);
+            let mut o = 0usize;
+            while o <= lim && pts.len() < 16 {
+                let xf = read_f64_le(s2, o);
+                let yf = read_f64_le(s2, o + 8);
+                let zf = read_f64_le(s2, o + 16);
+                // Reject all-zero padding triples so zero bytes never synthesize a fake origin ray.
+                let is_zero_pad = xf.abs() < 1e-8 && yf.abs() < 1e-8 && zf.abs() < 1e-8;
+                if !is_zero_pad
+                    && xf.is_finite()
+                    && yf.is_finite()
+                    && zf.is_finite()
+                    && xf.abs() < 50_000.0
+                    && yf.abs() < 50_000.0
+                {
+                    let ex = (xf.to_bits() >> 52) & 0x7FF;
+                    let ey = (yf.to_bits() >> 52) & 0x7FF;
+                    if (xf.abs() < 1e-8 || (975..=1042).contains(&ex))
+                        && (yf.abs() < 1e-8 || (975..=1042).contains(&ey))
+                    {
+                        let xm_raw = ft_to_m(xf);
+                        let ym_raw = ft_to_m(yf);
+                        let near = median_xy
+                            .is_none_or(|(mx, my)| (xm_raw - mx).hypot(ym_raw - my) <= 500.0);
+                        if near {
+                            let p = [xm_raw - ox, ym_raw - oy];
+                            if pts
+                                .iter()
+                                .all(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 0.25)
+                            {
+                                pts.push(p);
+                            }
+                            o += 24;
+                            continue;
+                        }
+                    }
+                }
+                o += 4;
+            }
+            if pts.len() >= 2 {
+                let mut best_pair = (pts[0], pts[1], 0.0f64);
+                for i in 0..pts.len() {
+                    for j in (i + 1)..pts.len() {
+                        let d = (pts[j][0] - pts[i][0]).hypot(pts[j][1] - pts[i][1]);
+                        if d > best_pair.2 {
+                            best_pair = (pts[i], pts[j], d);
+                        }
+                    }
+                }
+                if best_pair.2 < 1.0 {
+                    return None;
+                }
+                (best_pair.0, best_pair.1)
+            } else {
+                let bb = bbox_m?;
+                let x0 = bb[0] - ox;
+                let y0 = bb[1] - oy;
+                let x1 = bb[3] - ox;
+                let y1 = bb[4] - oy;
+                if (x1 - x0).hypot(y1 - y0) < 1.0 {
+                    return None;
+                }
+                if (x1 - x0) >= (y1 - y0) {
+                    ([x0, (y0 + y1) * 0.5], [x1, (y0 + y1) * 0.5])
+                } else {
+                    ([(x0 + x1) * 0.5, y0], [(x0 + x1) * 0.5, y1])
+                }
+            }
+        };
     let name = own_lbls
         .and_then(|v| v.first())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty() && !is_datum_head_label(s) && s.chars().count() <= 12)
+        .or_else(|| extract_grid_bubble_label(s2))
         .unwrap_or_else(|| format!("G{eid}"));
-    let mut pts: Vec<[f64; 2]> = Vec::new();
-    let lim = s2.len().min(4096).saturating_sub(24);
-    let mut o = 0usize;
-    while o <= lim && pts.len() < 16 {
-        let xf = read_f64_le(s2, o);
-        let yf = read_f64_le(s2, o + 8);
-        let zf = read_f64_le(s2, o + 16);
-        if xf.is_finite()
-            && yf.is_finite()
-            && zf.is_finite()
-            && xf.abs() < 50_000.0
-            && yf.abs() < 50_000.0
-        {
-            let ex = (xf.to_bits() >> 52) & 0x7FF;
-            let ey = (yf.to_bits() >> 52) & 0x7FF;
-            if (xf.abs() < 1e-8 || (975..=1042).contains(&ex))
-                && (yf.abs() < 1e-8 || (975..=1042).contains(&ey))
-            {
-                let xm_raw = ft_to_m(xf);
-                let ym_raw = ft_to_m(yf);
-                let near =
-                    median_xy.is_none_or(|(mx, my)| (xm_raw - mx).hypot(ym_raw - my) <= 500.0);
-                if near {
-                    let p = [xm_raw - ox, ym_raw - oy];
-                    if pts
-                        .iter()
-                        .all(|prev| (prev[0] - p[0]).hypot(prev[1] - p[1]) > 0.25)
-                    {
-                        pts.push(p);
-                    }
-                    o += 24;
-                    continue;
-                }
-            }
-        }
-        o += 4;
-    }
-    let (start_xy, end_xy) = if pts.len() >= 2 {
-        let mut best_pair = (pts[0], pts[1], 0.0f64);
-        for i in 0..pts.len() {
-            for j in (i + 1)..pts.len() {
-                let d = (pts[j][0] - pts[i][0]).hypot(pts[j][1] - pts[i][1]);
-                if d > best_pair.2 {
-                    best_pair = (pts[i], pts[j], d);
-                }
-            }
-        }
-        if best_pair.2 < 1.0 {
-            return None;
-        }
-        (best_pair.0, best_pair.1)
-    } else {
-        let bb = bbox_m?;
-        let x0 = bb[0] - ox;
-        let y0 = bb[1] - oy;
-        let x1 = bb[3] - ox;
-        let y1 = bb[4] - oy;
-        if (x1 - x0).hypot(y1 - y0) < 1.0 {
-            return None;
-        }
-        if (x1 - x0) >= (y1 - y0) {
-            ([x0, (y0 + y1) * 0.5], [x1, (y0 + y1) * 0.5])
-        } else {
-            ([(x0 + x1) * 0.5, y0], [(x0 + x1) * 0.5, y1])
-        }
-    };
     Some(CanonicalGrid {
         id: format!("grid-{partition_id}-{eid}"),
         name,
@@ -7632,6 +7881,23 @@ fn write_bbox_ft(b: &[f64; 6]) -> Vec<u8> {
     out
 }
 
+fn extract_64bit_window_placement_sill_m(data: &[u8], spans: &[(usize, usize)]) -> Option<f64> {
+    let mut ordered = spans.to_vec();
+    ordered.sort_by_key(|&(bs, be)| std::cmp::Reverse(be.saturating_sub(bs)));
+    ordered.into_iter().find_map(|(bs, be)| {
+        let b = data.get(bs..be)?;
+        if b.len() >= 129 && (b[115] != 0 || b[116] != 0) && b[117..121] == [0; 4] {
+            let v = read_f64_le(b, 121);
+            let exp = (v.to_bits() >> 52) & 0x7FF;
+            let ok = v.is_finite() && (v.abs() < 1e-9 || (970..=1042).contains(&exp));
+            let m = ft_to_m(v);
+            (ok && (0.0..=4.0).contains(&m)).then_some((m * 10000.0).round() / 10000.0)
+        } else {
+            None
+        }
+    })
+}
+
 #[cfg(test)]
 mod hebrew_tests {
     use super::*;
@@ -8047,6 +8313,122 @@ mod hebrew_tests {
         assert_eq!(
             reclassify_elevated_fixture("cabinet".into(), 1.50),
             "cabinet"
+        );
+    }
+
+    #[test]
+    fn grid_bubble_label_and_parametric_line_extraction() {
+        // Synthesize a Section 2 grid body with 1-char UTF-16LE label "A" and parametric line.
+        let mut s2 = vec![0u8; 512];
+        // Repeated label "A" at offset 35 and offset 79 (also test single-char "1" and "10").
+        for off in [35usize, 79usize] {
+            s2[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+            s2[off + 4..off + 6].copy_from_slice(&(b'A' as u16).to_le_bytes());
+        }
+        // [u0_ft, z0_ft, u1_ft, z1_ft] + tag 0x01 + origin_ft + unit dir.
+        let base = 406usize;
+        for (i, v) in [-100.0_f64, -5.0, 50.0, 40.0].iter().enumerate() {
+            s2[base + i * 8..base + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        s2[base + 32] = 1;
+        let line_off = base + 33; // 439
+        for (i, v) in [10.0_f64, 20.0, 4.0, 0.0, -1.0, 0.0].iter().enumerate() {
+            s2[line_off + i * 8..line_off + (i + 1) * 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let g = extract_grid_line_m(101, 79, None, &s2, 0.0, 0.0, None, None).unwrap();
+        assert_eq!(g.name, "A");
+        assert!((g.start_xy[0] - ft_to_m(10.0)).abs() < 1e-6);
+        assert!((g.end_xy[0] - ft_to_m(10.0)).abs() < 1e-6);
+        assert!((g.start_xy[1] - ft_to_m(120.0)).abs() < 1e-6);
+        assert!((g.end_xy[1] - ft_to_m(-30.0)).abs() < 1e-6);
+
+        // Numeric 1-char "1" and 2-digit "10" labels also decode cleanly (never G<eid>).
+        let mut s2_10 = vec![0u8; 512];
+        s2_10[79..83].copy_from_slice(&2u32.to_le_bytes());
+        s2_10[83..85].copy_from_slice(&(b'1' as u16).to_le_bytes());
+        s2_10[85..87].copy_from_slice(&(b'0' as u16).to_le_bytes());
+        assert_eq!(extract_grid_bubble_label(&s2_10).as_deref(), Some("10"));
+
+        let mut s2_1 = vec![0u8; 200];
+        s2_1[79..83].copy_from_slice(&1u32.to_le_bytes());
+        s2_1[83..85].copy_from_slice(&(b'1' as u16).to_le_bytes());
+        assert_eq!(extract_grid_bubble_label(&s2_1).as_deref(), Some("1"));
+
+        // Zero-padded record without GLine or bbox must return None instead of origin ray.
+        let zero_s2 = vec![0u8; 256];
+        assert!(extract_grid_line_m(999, 79, None, &zero_s2, 0.0, 0.0, None, None).is_none());
+    }
+
+    #[test]
+    fn auxiliary_ceiling_datum_and_new_fixture_classifications() {
+        assert!(is_auxiliary_ceiling_datum_name("Ceiling"));
+        assert!(is_auxiliary_ceiling_datum_name("Ceiling Level 1"));
+        assert!(is_auxiliary_ceiling_datum_name("הנמכת תקרה"));
+        assert!(is_auxiliary_ceiling_datum_name("תקרה"));
+        assert!(!is_auxiliary_ceiling_datum_name("Level 2"));
+        assert!(!is_auxiliary_ceiling_datum_name("קומה 2"));
+
+        assert_eq!(
+            classify_fixture_with_category(
+                &["מתלה כביסה".into(), "120cm".into()],
+                "120cm",
+                "מתלה כביסה",
+                "OST_SpecialityEquipment",
+                CAT_SPECIALITY,
+                1.2,
+                0.5,
+                0.08,
+                &BimElementKind::Fixture,
+            ),
+            "shelf"
+        );
+        assert_eq!(
+            classify_fixture_with_category(
+                &["50cm dia".into(), "PF_Dud".into()],
+                "PF_Dud",
+                "50cm dia",
+                "OST_PlumbingFixtures",
+                CAT_PLUMBING,
+                0.5,
+                0.5,
+                1.2,
+                &BimElementKind::Fixture,
+            ),
+            "tank"
+        );
+        assert_eq!(
+            classify_fixture_with_category(
+                &[
+                    "Steel-Stainless-NA".into(),
+                    "http://www.us.kohler.com/index.jsp".into()
+                ],
+                "http://www.us.kohler.com/index.jsp",
+                "Steel-Stainless-NA",
+                "OST_PlumbingFixtures",
+                CAT_PLUMBING,
+                0.838,
+                0.559,
+                0.237,
+                &BimElementKind::Fixture,
+            ),
+            "kitchen_sink"
+        );
+    }
+
+    #[test]
+    fn window_64bit_placement_sill_prefers_placement_body_over_trailing_aux_block() {
+        let mut buf = vec![0u8; 577 + 300];
+        let placement = &mut buf[..577];
+        placement[115] = 2;
+        placement[117..121].copy_from_slice(&[0; 4]);
+        let sill_ft = 1.10_f64 / 0.3048_f64;
+        placement[121..129].copy_from_slice(&sill_ft.to_le_bytes());
+
+        // Trailing 300-byte auxiliary span of zeros listed after the placement span.
+        let spans = [(0usize, 577usize), (577usize, 877usize)];
+        assert_eq!(
+            extract_64bit_window_placement_sill_m(&buf, &spans),
+            Some(1.1)
         );
     }
 }

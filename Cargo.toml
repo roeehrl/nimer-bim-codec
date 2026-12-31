@@ -1,6 +1,6 @@
 [package]
 name = "nimer-bim-codec"
-version = "0.2.16"
+version = "0.2.17"
 edition = "2021"
 rust-version = "1.82"
 license = "Apache-2.0"

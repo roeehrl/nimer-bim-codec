@@ -951,24 +951,52 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
         }
     }
 
-    // Build level lookup (deduplicated within 0.18 m across partitions) and ensure every non-opaque element has cached GRep geometry.
+    // Build level lookup (deduplicated within 0.18 m, or 0.45 m for same-named structural/FFL
+    // datums preferring majority vote count) and ensure every non-opaque element has cached GRep geometry.
+    let norm_lvl_name = |s: &str| {
+        crate::real_rvt::normalize_hebrew_bim_text(s)
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let is_gen_lvl = |s: &str| {
+        let l = s.trim().to_ascii_lowercase();
+        l.starts_with("level ") || l.is_empty()
+    };
     let mut raw_levels: Vec<(String, String, f64)> = elements
         .iter()
         .filter(|e| matches!(e.kind, BimElementKind::Level))
         .map(|e| (e.id.clone(), e.name.clone(), e.elevation_m.unwrap_or(0.0)))
         .collect();
+    let mut lvl_votes: BTreeMap<(String, i64), usize> = BTreeMap::new();
+    for (_, name, z) in &raw_levels {
+        *lvl_votes
+            .entry((norm_lvl_name(name), (z * 20.0).round() as i64))
+            .or_insert(0) += 1;
+    }
+    let vote_of = |name: &str, z: f64| -> usize {
+        lvl_votes
+            .get(&(norm_lvl_name(name), (z * 20.0).round() as i64))
+            .copied()
+            .unwrap_or(0)
+    };
     raw_levels.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
     let mut level_remap: BTreeMap<String, String> = BTreeMap::new();
     let mut level_list: Vec<(String, String, f64)> = Vec::new();
     for lv in raw_levels {
-        if let Some(ex) = level_list.iter_mut().find(|x| (x.2 - lv.2).abs() <= 0.18) {
-            let ex_gen = ex.1.to_ascii_lowercase().starts_with("level ");
-            let lv_gen = lv.1.to_ascii_lowercase().starts_with("level ");
-            if ex_gen && !lv_gen {
+        let lv_norm = norm_lvl_name(&lv.1);
+        let lv_gen = is_gen_lvl(&lv.1);
+        if let Some(ex) = level_list.iter_mut().find(|x| {
+            let dz = (x.2 - lv.2).abs();
+            dz <= 0.18 || (!lv_gen && norm_lvl_name(&x.1) == lv_norm && dz <= 0.45)
+        }) {
+            let ex_gen = is_gen_lvl(&ex.1);
+            let lv_v = vote_of(&lv.1, lv.2);
+            let ex_v = vote_of(&ex.1, ex.2);
+            if lv_v > ex_v || (lv_v == ex_v && ex_gen && !lv_gen) {
                 let old_id = ex.0.clone();
                 let new_id = lv.0.clone();
                 *ex = lv;
-                level_remap.insert(old_id, new_id.clone());
+                level_remap.insert(old_id, new_id);
             } else {
                 level_remap.insert(lv.0.clone(), ex.0.clone());
             }
@@ -1165,6 +1193,9 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
 
     // Anchor header-only plumbing fixtures whose accessibility clearance bbox was clamped without an insert point.
     anchor_clamped_header_only_plumbing_to_walls(&mut elements);
+
+    // Elevate compact wall-hung hot-water cylinders (`tank` / `PF_Dud`) co-located above a floor washer.
+    elevate_colocated_wall_hung_tanks(&mut elements);
 
     // Pre-compute wall opening void boxes so 3D wall GRreps include cutouts.
     let mut voids_by_host: BTreeMap<String, Vec<[f64; 6]>> = BTreeMap::new();
@@ -1585,9 +1616,215 @@ fn rect_bounds_if_aabb(pts: &[[f64; 2]]) -> Option<[f64; 4]> {
     }
 }
 
-/// Deduplicate nearly identical room boxes and clip smaller overlapping rooms/shafts out of
-/// larger rectangular rooms on the same storey (end-strip trim or 6-vertex L-polygon cut).
+fn point_in_polygon_xy(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
+    let mut inside = false;
+    let n = poly.len();
+    if n < 3 {
+        return false;
+    }
+    let mut j = n - 1;
+    for i in 0..n {
+        let (xi, yi) = (poly[i][0], poly[i][1]);
+        let (xj, yj) = (poly[j][0], poly[j][1]);
+        if (yi > p[1]) != (yj > p[1]) && p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Score how well a room's name agrees with the fixtures placed inside its polygon.
+fn room_fixture_consistency(elements: &[BimElement], room_idx: usize) -> i32 {
+    let room = &elements[room_idx];
+    let name = crate::real_rvt::normalize_hebrew_bim_text(&room.name).to_ascii_lowercase();
+    let is_kitchen = name.contains("מטבח") || name.contains("kitchen");
+    let is_bed = name.contains("שינה") || name.contains("bed");
+    let is_bath = name.contains("רחצה")
+        || name.contains("מקלח")
+        || name.contains("שירותים")
+        || name.contains("bath");
+    let mut score = 0i32;
+    for fx in elements {
+        if !matches!(fx.kind, BimElementKind::Fixture) || fx.storey_id != room.storey_id {
+            continue;
+        }
+        let Some(&p) = fx.line_xy.first() else {
+            continue;
+        };
+        if !point_in_polygon_xy(p, &room.polygon_xy) {
+            continue;
+        }
+        match fx.fixture_kind.as_deref().unwrap_or("") {
+            "kitchen_counter" | "kitchen_sink" | "stove" | "cooktop" => {
+                score += if is_kitchen {
+                    2
+                } else if is_bed || is_bath {
+                    -2
+                } else {
+                    0
+                };
+            }
+            "bed" | "bed_single" | "bed_double" | "wardrobe" => {
+                score += if is_bed {
+                    2
+                } else if is_kitchen || is_bath {
+                    -2
+                } else {
+                    0
+                };
+            }
+            "wc" | "toilet" | "bath" | "shower" => {
+                score += if is_bath {
+                    2
+                } else if is_kitchen || is_bed {
+                    -2
+                } else {
+                    0
+                };
+            }
+            _ => {}
+        }
+    }
+    score
+}
+
+/// Elevate compact wall-hung water-heater cylinders (`tank`, <= 0.75 m footprint, <= 1.50 m tall)
+/// that share a laundry alcove with a floor-standing `washer` so they mount above the machine.
+fn elevate_colocated_wall_hung_tanks(elements: &mut [BimElement]) {
+    let washers: Vec<(String, [f64; 2])> = elements
+        .iter()
+        .filter(|e| {
+            matches!(e.kind, BimElementKind::Fixture)
+                && e.fixture_kind.as_deref() == Some("washer")
+                && e.height_m.unwrap_or(0.0) <= 1.00
+                && !e.line_xy.is_empty()
+        })
+        .map(|e| (e.storey_id.clone().unwrap_or_default(), e.line_xy[0]))
+        .collect();
+    if washers.is_empty() {
+        return;
+    }
+    for el in elements.iter_mut() {
+        if !matches!(el.kind, BimElementKind::Fixture)
+            || el.fixture_kind.as_deref() != Some("tank")
+            || el.line_xy.is_empty()
+        {
+            continue;
+        }
+        let w = el.width_m.unwrap_or(0.0);
+        let d = el.depth_m.unwrap_or(0.0);
+        let h = el.height_m.unwrap_or(0.0);
+        let sill = el.sill_m.unwrap_or(0.0);
+        if w <= 0.75 && d <= 0.75 && h <= 1.50 && sill < 0.85 {
+            let sid = el.storey_id.as_deref().unwrap_or("");
+            let pos = el.line_xy[0];
+            let over_washer = washers
+                .iter()
+                .any(|(wsid, wp)| wsid == sid && (wp[0] - pos[0]).hypot(wp[1] - pos[1]) <= 0.45);
+            if over_washer {
+                el.sill_m = Some(0.95);
+                el.grep = None;
+            }
+        }
+    }
+}
+
+/// Deduplicate nearly identical room boxes (arbitrary polygons first, then 4-vertex AABBs) and
+/// clip smaller overlapping rooms/shafts out of larger rectangular rooms on the same storey.
 pub fn clip_overlapping_room_boxes(elements: &mut Vec<BimElement>) {
+    // Pass 0: deduplicate coincident arbitrary polygons (including 6-vertex L-shapes) on the same storey.
+    let mut poly_rooms_by_storey: BTreeMap<String, Vec<(usize, f64, [f64; 4])>> = BTreeMap::new();
+    for (idx, el) in elements.iter().enumerate() {
+        if matches!(el.kind, BimElementKind::Room) && el.polygon_xy.len() >= 3 {
+            let area = polygon_area_abs(&el.polygon_xy);
+            if area > 0.5 {
+                let mut bx0 = f64::INFINITY;
+                let mut by0 = f64::INFINITY;
+                let mut bx1 = f64::NEG_INFINITY;
+                let mut by1 = f64::NEG_INFINITY;
+                for p in &el.polygon_xy {
+                    bx0 = bx0.min(p[0]);
+                    by0 = by0.min(p[1]);
+                    bx1 = bx1.max(p[0]);
+                    by1 = by1.max(p[1]);
+                }
+                poly_rooms_by_storey
+                    .entry(el.storey_id.clone().unwrap_or_default())
+                    .or_default()
+                    .push((idx, area, [bx0, by0, bx1, by1]));
+            }
+        }
+    }
+    let mut drop_set_all: std::collections::BTreeSet<usize> = std::collections::BTreeSet::new();
+    for rooms in poly_rooms_by_storey.values() {
+        for a_pos in 0..rooms.len() {
+            let (i, area_i, bbi) = rooms[a_pos];
+            if drop_set_all.contains(&i) {
+                continue;
+            }
+            for &(j, area_j, bbj) in rooms.iter().skip(a_pos + 1) {
+                if drop_set_all.contains(&j) {
+                    continue;
+                }
+                let bbox_match = (bbi[0] - bbj[0]).abs() <= 0.15
+                    && (bbi[1] - bbj[1]).abs() <= 0.15
+                    && (bbi[2] - bbj[2]).abs() <= 0.15
+                    && (bbi[3] - bbj[3]).abs() <= 0.15;
+                let area_match = (area_i - area_j).abs() <= 0.10 * area_i.max(area_j);
+                if bbox_match && area_match {
+                    let i_heb = elements[i]
+                        .name
+                        .chars()
+                        .any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c));
+                    let j_heb = elements[j]
+                        .name
+                        .chars()
+                        .any(|c| ('\u{05D0}'..='\u{05EA}').contains(&c));
+                    let i_gen = is_generic_element_name(
+                        &elements[i].name,
+                        elements[i].element_id,
+                        &BimElementKind::Room,
+                    );
+                    let j_gen = is_generic_element_name(
+                        &elements[j].name,
+                        elements[j].element_id,
+                        &BimElementKind::Room,
+                    );
+                    let keep_i = if (i_heb && !j_heb) || (i_heb == j_heb && !i_gen && j_gen) {
+                        true
+                    } else if i_heb == j_heb && i_gen == j_gen {
+                        // Tie: prefer the name consistent with the fixtures placed inside it
+                        // (kitchen casework -> kitchen, beds -> bedroom), then the later record.
+                        let si = room_fixture_consistency(elements, i);
+                        let sj = room_fixture_consistency(elements, j);
+                        if si != sj {
+                            si > sj
+                        } else {
+                            elements[i].element_id > elements[j].element_id
+                        }
+                    } else {
+                        false
+                    };
+                    if keep_i {
+                        drop_set_all.insert(j);
+                    } else {
+                        drop_set_all.insert(i);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if !drop_set_all.is_empty() {
+        let mut idx = 0usize;
+        elements.retain(|_| {
+            let keep = !drop_set_all.contains(&idx);
+            idx += 1;
+            keep
+        });
+    }
+
     let mut by_storey: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (idx, el) in elements.iter().enumerate() {
         if matches!(el.kind, BimElementKind::Room) && rect_bounds_if_aabb(&el.polygon_xy).is_some()
@@ -2092,5 +2329,111 @@ mod tests {
             "expected bath cy ~ 13.769, got {}",
             anchored_bath.line_xy[0][1]
         );
+    }
+
+    #[test]
+    fn dedup_coincident_l_polygon_rooms_and_elevate_boiler_over_washer() {
+        let l_poly = vec![
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [4.0, 2.0],
+            [2.0, 2.0],
+            [2.0, 3.0],
+            [0.0, 3.0],
+        ];
+        let mk_room = |id: &str, eid: u64, name: &str| BimElement {
+            id: id.into(),
+            element_id: eid,
+            unique_id: id.into(),
+            kind: BimElementKind::Room,
+            category: "OST_Rooms".into(),
+            name: name.into(),
+            storey_id: Some("L4".into()),
+            family_symbol_id: None,
+            family_name: None,
+            type_name: None,
+            host_id: None,
+            structural_role: None,
+            is_external: false,
+            locked: false,
+            is_opaque: false,
+            original_blob_hex: None,
+            elevation_m: None,
+            height_m: None,
+            thickness_m: None,
+            width_m: None,
+            depth_m: None,
+            sill_m: None,
+            rotation_rad: None,
+            fixture_kind: None,
+            line_xy: Vec::new(),
+            polygon_xy: l_poly.clone(),
+            holes_xy: Vec::new(),
+            layers: Vec::new(),
+            riser_count: None,
+            tread_depth_m: None,
+            parameters: BTreeMap::new(),
+            grep: None,
+        };
+        let mut counter = mk_room("cw-1", 3, "Kitchen");
+        counter.kind = BimElementKind::Fixture;
+        counter.polygon_xy = Vec::new();
+        counter.fixture_kind = Some("kitchen_counter".into());
+        counter.line_xy = vec![[1.0, 1.0]];
+        // Bedroom record has the HIGHER element id, so only the fixture evidence can keep the kitchen.
+        let mut elems = vec![
+            mk_room("bim-578-2", 2, "מטבח"),
+            mk_room("bim-573-9", 9, "ח. שינה"),
+            counter,
+        ];
+        clip_overlapping_room_boxes(&mut elems);
+        let rooms: Vec<_> = elems
+            .iter()
+            .filter(|e| matches!(e.kind, BimElementKind::Room))
+            .collect();
+        assert_eq!(rooms.len(), 1);
+        assert_eq!(rooms[0].name, "מטבח");
+
+        let mk_fx =
+            |id: &str, eid: u64, fk: &str, w: f64, d: f64, h: f64, x: f64, y: f64| BimElement {
+                id: id.into(),
+                element_id: eid,
+                unique_id: id.into(),
+                kind: BimElementKind::Fixture,
+                category: "OST_PlumbingFixtures".into(),
+                name: fk.into(),
+                storey_id: Some("L6".into()),
+                family_symbol_id: None,
+                family_name: None,
+                type_name: None,
+                host_id: None,
+                structural_role: None,
+                is_external: false,
+                locked: false,
+                is_opaque: false,
+                original_blob_hex: None,
+                elevation_m: None,
+                height_m: Some(h),
+                thickness_m: None,
+                width_m: Some(w),
+                depth_m: Some(d),
+                sill_m: Some(0.0),
+                rotation_rad: Some(0.0),
+                fixture_kind: Some(fk.into()),
+                line_xy: vec![[x, y]],
+                polygon_xy: Vec::new(),
+                holes_xy: Vec::new(),
+                layers: Vec::new(),
+                riser_count: None,
+                tread_depth_m: None,
+                parameters: BTreeMap::new(),
+                grep: None,
+            };
+        let mut fxs = vec![
+            mk_fx("washer-1", 10, "washer", 0.6, 0.6, 0.85, 12.93, 19.88),
+            mk_fx("tank-1", 11, "tank", 0.5, 0.5, 1.2, 12.91, 19.67),
+        ];
+        elevate_colocated_wall_hung_tanks(&mut fxs);
+        assert_eq!(fxs[1].sill_m, Some(0.95));
     }
 }
