@@ -245,10 +245,16 @@ pub fn decode_real_elem_table(
     let mut off = 6usize;
     if has_dup_id_layout {
         let mut seen = BTreeSet::new();
+        let is_valid_dup_row = |buf: &[u8], pos: usize| -> Option<u64> {
+            if pos + 40 > buf.len() {
+                return None;
+            }
+            let a = u64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+            let b = u64::from_le_bytes(buf[pos + 20..pos + 28].try_into().unwrap());
+            (a > 0 && a < 500_000_000 && a == b).then_some(a)
+        };
         while off + 40 <= data.len() && entries.len() < count.saturating_add(4096) {
-            let id = u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
-            let id_dup = u64::from_le_bytes(data[off + 20..off + 28].try_into().unwrap());
-            if id > 0 && id < (1u64 << 52) && id == id_dup {
+            if let Some(id) = is_valid_dup_row(data, off) {
                 let b = &data[off..off + 40];
                 if seen.insert(id) {
                     entries.push(ElemTableEntry {
@@ -261,13 +267,15 @@ pub fn decode_real_elem_table(
                 }
                 off += 40;
             } else {
-                let max_scan = (off + 16_384).min(data.len().saturating_sub(40));
+                // Require two consecutive valid dup-ID rows when resyncing so repeated zero/tag
+                // bytes inside inter-block gaps cannot falsely lock alignment.
+                let max_scan = (off + 16_384).min(data.len().saturating_sub(80));
                 let mut found = false;
                 let mut scan = off + 1;
                 while scan <= max_scan {
-                    let a = u64::from_le_bytes(data[scan..scan + 8].try_into().unwrap());
-                    let b = u64::from_le_bytes(data[scan + 20..scan + 28].try_into().unwrap());
-                    if a > 0 && a < (1u64 << 52) && a == b {
+                    if is_valid_dup_row(data, scan).is_some()
+                        && is_valid_dup_row(data, scan + 40).is_some()
+                    {
                         off = scan;
                         found = true;
                         break;
@@ -946,7 +954,9 @@ fn build_from_s1_headers(
     let mut spans: BTreeMap<String, RealRecordSpan> = BTreeMap::new();
     let mut storey_elevs: Vec<(String, f64)> = Vec::new();
 
-    for (eid, name, elev_m, f64_off) in &levels {
+    // Compute floor-to-floor heights between consecutive sorted levels so datum storeys
+    // like Foundation (-0.80 m) -> Level 1 (0.00 m) get exact 0.80 m height instead of 3.0 m.
+    for (idx, (eid, name, elev_m, f64_off)) in levels.iter().enumerate() {
         let id = format!("bim-{partition_id}-{eid}");
         let mut el = make_base_elem(
             id.clone(),
@@ -958,6 +968,13 @@ fn build_from_s1_headers(
             name.clone(),
         );
         el.elevation_m = Some(*elev_m);
+        if idx + 1 < levels.len() {
+            let f2f = (levels[idx + 1].2 - *elev_m).max(0.25);
+            el.height_m = Some((f2f * 10_000.0).round() / 10_000.0);
+        } else if idx > 0 {
+            let prev_f2f = (*elev_m - levels[idx - 1].2).clamp(2.4, 5.0);
+            el.height_m = Some((prev_f2f * 10_000.0).round() / 10_000.0);
+        }
         el.parameters
             .insert("elevation_m".into(), serde_json::json!(elev_m));
         el.parameters
@@ -1283,6 +1300,20 @@ fn build_from_s1_headers(
             &storey_names_by_id,
             &level_lookup_by_eid,
         );
+        if matches!(kind, BimElementKind::Window) {
+            let fam_l = fam_name.as_deref().unwrap_or("").trim().to_ascii_lowercase();
+            // Skip standalone shutter cover families (`Triss_Cover`), never real window families
+            // whose type name merely indicates an integrated cover (`..._w Triss_Cover`).
+            if fam_l == "triss_cover"
+                || fam_l.starts_with("triss_cover ")
+                || fam_l.starts_with("triss_cover_")
+                || fam_l == "shutter box"
+                || fam_l.starts_with("ארגז תריס")
+            {
+                opaque_count += 1;
+                continue;
+            }
+        }
         let mut el = make_base_elem(
             id.clone(),
             h.eid,
@@ -1318,11 +1349,23 @@ fn build_from_s1_headers(
                     extract_wall_brep_axis_and_thickness_m(body, [x0, y0, z0, x1, y1, z1], ox, oy)
                 });
                 let (a, b, thick) = if let Some((pa, pb, bt)) = brep_wall {
-                    (pa, pb, bt.clamp(0.05, 0.80))
+                    let parsed_t = parse_wall_thickness_m(&primary_name)
+                        .or_else(|| fam_name.as_deref().and_then(parse_wall_thickness_m));
+                    let eff_t = if bt > 0.45 {
+                        parsed_t.unwrap_or(bt)
+                    } else {
+                        bt
+                    };
+                    (pa, pb, eff_t.clamp(0.05, 0.80))
                 } else {
-                    let is_diagonal = dx > 0.65 && dy > 0.65;
+                    // Only treat an AABB-fallback wall as diagonal when its aspect ratio
+                    // genuinely indicates a non-axis-aligned wall (> ~12 deg), never when a
+                    // straight orthogonal wall has a 0.65-1.10 m AABB padding/trim margin.
+                    let is_diagonal = dx > 0.65 && dy > 0.65 && (dx.min(dy) / dx.max(dy)) > 0.22;
                     if is_diagonal {
-                        let parsed_t = parse_wall_thickness_m(&primary_name).unwrap_or(0.20);
+                        let parsed_t = parse_wall_thickness_m(&primary_name)
+                            .or_else(|| fam_name.as_deref().and_then(parse_wall_thickness_m))
+                            .unwrap_or(0.20);
                         let diag_swap = blocks_by_eid.get(&h.eid).is_some_and(|&(_, bs, be, _)| {
                             detect_diagonal_flip(&data[bs..be], [x0, y0, x1, y1], ox, oy)
                         });
@@ -1334,12 +1377,18 @@ fn build_from_s1_headers(
                     } else if dx >= dy {
                         let cy = (y0 + y1) * 0.5;
                         let t = parse_wall_thickness_m(&primary_name)
-                            .unwrap_or_else(|| dy.clamp(0.05, 0.80));
+                            .or_else(|| fam_name.as_deref().and_then(parse_wall_thickness_m))
+                            .unwrap_or_else(|| {
+                                if dy > 0.45 { 0.20 } else { dy.clamp(0.05, 0.45) }
+                            });
                         ([x0, cy], [x1, cy], t.clamp(0.05, 0.80))
                     } else {
                         let cx = (x0 + x1) * 0.5;
                         let t = parse_wall_thickness_m(&primary_name)
-                            .unwrap_or_else(|| dx.clamp(0.05, 0.80));
+                            .or_else(|| fam_name.as_deref().and_then(parse_wall_thickness_m))
+                            .unwrap_or_else(|| {
+                                if dx > 0.45 { 0.20 } else { dx.clamp(0.05, 0.45) }
+                            });
                         ([cx, y0], [cx, y1], t.clamp(0.05, 0.80))
                     }
                 };
@@ -1513,6 +1562,12 @@ fn build_from_s1_headers(
                     .or(fam_matched_w)
                     .or(label_w)
                     .or(fam_fallback_w);
+                // Guard against multi-type family BIPs leaking a wrong sibling type width/height
+                // when the explicit type/instance label states dimensions (e.g. `100/210`).
+                let explicit_w = match (explicit_w, label_w) {
+                    (Some(ew), Some(lw)) if (ew - lw).abs() > 0.35 => Some(lw),
+                    (ew, _) => ew,
+                };
                 let mut w = explicit_w.unwrap_or(bbox_w);
                 let mut eff_explicit_w = explicit_w;
                 if matches!(kind, BimElementKind::Door)
@@ -1525,14 +1580,16 @@ fn build_from_s1_headers(
                     w = (w - 0.26).clamp(0.75, 0.85);
                     eff_explicit_w = Some(w);
                 }
-                let h_m = bin_inst_h
+                let raw_h_choice = bin_inst_h
                     .or(bin_type_h)
                     .or(fam_matched_h)
                     .or(label_h)
-                    .or(fam_fallback_h)
-                    .unwrap_or(raw_h)
-                    .max(0.35)
-                    .clamp(0.35, 5.0);
+                    .or(fam_fallback_h);
+                let raw_h_choice = match (raw_h_choice, label_h) {
+                    (Some(eh), Some(lh)) if (eh - lh).abs() > 0.35 => Some(lh),
+                    (eh, _) => eh,
+                };
+                let h_m = raw_h_choice.unwrap_or(raw_h).max(0.35).clamp(0.35, 5.0);
                 let sill = inst_params
                     .as_ref()
                     .and_then(|pm| pm.first_m(BIP_SILL_HEIGHT, 0.0, 4.0))
@@ -1841,6 +1898,9 @@ fn build_from_s1_headers(
                     let joined_low = lbls.join(" ").to_ascii_lowercase();
                     let joined_he = lbls.join(" ");
                     let is_clutter = joined_low.contains("floor drain")
+                        || joined_low.contains("floor gill")
+                        || joined_low.contains("gully")
+                        || joined_he.contains("ניקוז")
                         || joined_he.contains("ק.נ")
                         || joined_low.contains("sprinkler")
                         || joined_he.contains("ספרינקלר")
@@ -1852,7 +1912,7 @@ fn build_from_s1_headers(
                         || joined_low.contains("ac inverter")
                         || joined_low.contains("no. steps")
                         || (joined_low.contains("1100") && joined_he.contains("ליטר"))
-                        || (h.cat == CAT_PLUMBING && w <= 0.28 && d <= 0.28 && h_m <= 0.55)
+                        || (h.cat == CAT_PLUMBING && w <= 0.35 && d <= 0.35 && h_m <= 0.55)
                         || (h.cat == CAT_PLUMBING && w <= 0.35 && d <= 0.35 && h_m >= 2.10);
                     if is_clutter || is_parallel_array_wrapper(&primary_low, &fam_low, fdx, fdy) {
                         opaque_count += 1;
@@ -1979,6 +2039,21 @@ fn build_from_s1_headers(
                         }
                     }
                     _ => {}
+                }
+                // Clamp large shower floor-slope/clearance symbols to realistic tray dimensions
+                // so showers never bleed through bathroom partition walls.
+                if h.cat == CAT_PLUMBING && (fkind == "shower") {
+                    if w > 1.35 && d <= 1.25 {
+                        w = 1.20;
+                        geometry_adjusted = true;
+                    } else if d > 1.35 && w <= 1.25 {
+                        d = 1.20;
+                        geometry_adjusted = true;
+                    } else if w > 1.35 && d > 1.35 {
+                        w = w.min(1.20);
+                        d = d.min(1.20);
+                        geometry_adjusted = true;
+                    }
                 }
                 let rel_z = (fz0 - level_elev).max(0.0);
                 let fkind = reclassify_elevated_fixture(fkind, rel_z);
@@ -2231,6 +2306,19 @@ fn build_from_s1_headers(
         let thin_penalty = if wt < 0.08 { 0.35 } else { 0.0 };
         (orient_penalty + thin_penalty, ok)
     };
+    let indoor_room_polys: Vec<(String, Vec<[f64; 2]>)> = elements
+        .iter()
+        .filter(|rm| {
+            matches!(rm.kind, BimElementKind::Room)
+                && rm.polygon_xy.len() >= 3
+                && !rm.name.contains("מרפסת")
+                && !rm.name.contains("גג")
+                && !rm.name.contains("חצר")
+                && !rm.name.to_ascii_lowercase().contains("balcony")
+                && !rm.name.to_ascii_lowercase().contains("terrace")
+        })
+        .map(|rm| (rm.storey_id.clone().unwrap_or_default(), rm.polygon_xy.clone()))
+        .collect();
     type CurtainPanelItem = (usize, [f64; 2], f64, f64, f64, f64);
     let mut unhosted_curtain_panels: Vec<(String, CurtainPanelItem)> = Vec::new();
     for (el_idx, el) in elements.iter_mut().enumerate() {
@@ -2372,8 +2460,19 @@ fn build_from_s1_headers(
             }
         } else if matches!(el.kind, BimElementKind::Railing) {
             if let Some(&[x0, y0, x1, y1]) = railing_bboxes.get(&el.id) {
+                let r_low = el.name.to_ascii_lowercase();
+                let is_stair_handrail = el.name.contains("מאחז יד")
+                    || el.name.contains("מדרגות")
+                    || r_low.contains("handrail")
+                    || r_low.contains("stair");
                 if (x1 - x0) > 0.45 && (y1 - y0) > 0.45 {
                     let sid = el.storey_id.as_deref().unwrap_or("");
+                    if is_stair_handrail {
+                        // Never fabricate a 4-sided bbox cage around stair handrails;
+                        // mark empty so callers keep stair-run railings aligned to actual flights.
+                        el.line_xy.clear();
+                        continue;
+                    }
                     let edges = [
                         ([x0, y0], [x1, y0]),
                         ([x1, y0], [x1, y1]),
@@ -2409,8 +2508,33 @@ fn build_from_s1_headers(
                         hits >= 2
                     });
                     let free_count = against_wall.iter().filter(|&&w| !w).count();
-                    if free_count == 0 || free_count == 4 {
-                        el.line_xy = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+                    if free_count == 0 {
+                        el.line_xy.clear();
+                    } else if free_count == 4 {
+                        // Prefer the single open balcony edge (or clear when inside an indoor room).
+                        let inside_indoor = indoor_room_polys.iter().any(|(rsid, rpoly)| {
+                            rsid == sid && {
+                                let px = (x0 + x1) * 0.5;
+                                let py = (y0 + y1) * 0.5;
+                                let mut inside = false;
+                                let n = rpoly.len();
+                                for i in 0..n {
+                                    let a = rpoly[i];
+                                    let b = rpoly[(i + 1) % n];
+                                    if (a[1] > py) != (b[1] > py)
+                                        && px < a[0] + (py - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+                                    {
+                                        inside = !inside;
+                                    }
+                                }
+                                inside
+                            }
+                        });
+                        if inside_indoor {
+                            el.line_xy.clear();
+                        } else {
+                            el.line_xy = vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]];
+                        }
                     } else if let Some(first_wall) = against_wall.iter().position(|&w| w) {
                         // Walk edges starting right after a wall-backed edge to chain contiguous free sides.
                         let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
@@ -2609,6 +2733,116 @@ fn build_from_s1_headers(
         }
     }
 
+    // Drop cleared synthetic stair-handrail bboxes and deduplicate identical railings.
+    {
+        let mut seen_rails: Vec<(String, [f64; 2], [f64; 2])> = Vec::new();
+        elements.retain(|el| {
+            if !matches!(el.kind, BimElementKind::Railing) {
+                return true;
+            }
+            if el.line_xy.len() < 2 {
+                return false;
+            }
+            let sid = el.storey_id.clone().unwrap_or_default();
+            let p0 = el.line_xy[0];
+            let p1 = el.line_xy[el.line_xy.len() - 1];
+            let dup = seen_rails.iter().any(|(rsid, a, b)| {
+                rsid == &sid
+                    && (((p0[0] - a[0]).hypot(p0[1] - a[1]) <= 0.10
+                        && (p1[0] - b[0]).hypot(p1[1] - b[1]) <= 0.10)
+                        || ((p0[0] - b[0]).hypot(p0[1] - b[1]) <= 0.10
+                            && (p1[0] - a[0]).hypot(p1[1] - a[1]) <= 0.10))
+            });
+            if dup {
+                return false;
+            }
+            seen_rails.push((sid, p0, p1));
+            true
+        });
+    }
+
+    // Per-storey wall endpoint L/T join pass: close small 0.02..0.28 m centerline slits
+    // at wall intersections without bridging real openings.
+    {
+        let wall_indices: Vec<usize> = elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(e.kind, BimElementKind::Wall | BimElementKind::CurtainWall)
+                    && e.line_xy.len() == 2
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let snap: Vec<(usize, String, [f64; 2], [f64; 2], f64)> = wall_indices
+            .iter()
+            .map(|&i| {
+                (
+                    i,
+                    elements[i].storey_id.clone().unwrap_or_default(),
+                    elements[i].line_xy[0],
+                    elements[i].line_xy[1],
+                    elements[i].thickness_m.unwrap_or(0.20),
+                )
+            })
+            .collect();
+        let mut updates: Vec<(usize, usize, [f64; 2])> = Vec::new();
+        for &(i, ref sid, a, b, th) in &snap {
+            let dx = b[0] - a[0];
+            let dy = b[1] - a[1];
+            let len = dx.hypot(dy);
+            if len < 0.25 {
+                continue;
+            }
+            let ux = dx / len;
+            let uy = dy / len;
+            for (end_idx, (pt, dir_x, dir_y)) in [(a, -ux, -uy), (b, ux, uy)].into_iter().enumerate() {
+                let mut best_ext: Option<(f64, [f64; 2])> = None;
+                let mut already_joined = false;
+                for &(j, ref osid, oa, ob, oth) in &snap {
+                    if i == j || sid != osid {
+                        continue;
+                    }
+                    let d_edge = dist_point_to_segment(pt, oa, ob) - (oth * 0.5 + th * 0.15);
+                    if d_edge <= 0.025 {
+                        already_joined = true;
+                        break;
+                    }
+                    if d_edge > 0.28 {
+                        continue;
+                    }
+                    let odx = ob[0] - oa[0];
+                    let ody = ob[1] - oa[1];
+                    let olen = odx.hypot(ody);
+                    if olen < 0.15 {
+                        continue;
+                    }
+                    let denom = dir_x * ody - dir_y * odx;
+                    if denom.abs() < 0.15 * olen {
+                        continue;
+                    }
+                    let qx = oa[0] - pt[0];
+                    let qy = oa[1] - pt[1];
+                    let t = (qx * ody - qy * odx) / denom;
+                    let u = (qx * dir_y - qy * dir_x) / denom;
+                    if (0.015..=0.45).contains(&t) && (-0.25..=1.25).contains(&u) {
+                        let cand_pt = [pt[0] + dir_x * t, pt[1] + dir_y * t];
+                        if best_ext.is_none_or(|(bt, _)| t < bt) {
+                            best_ext = Some((t, cand_pt));
+                        }
+                    }
+                }
+                if !already_joined {
+                    if let Some((_, new_pt)) = best_ext {
+                        updates.push((i, end_idx, new_pt));
+                    }
+                }
+            }
+        }
+        for (i, end_idx, new_pt) in updates {
+            elements[i].line_xy[end_idx] = new_pt;
+        }
+    }
+
     let mut dimensions: Vec<CanonicalDimension> = Vec::new();
     let mut grids: Vec<CanonicalGrid> = Vec::new();
     let mut text_notes: Vec<CanonicalTextNote> = Vec::new();
@@ -2648,7 +2882,22 @@ fn build_from_s1_headers(
                     &storey_elevs,
                     &storey_names_by_id,
                 ) {
-                    dimensions.push(dim);
+                    let drop_orphan = dim.storey_id.is_none()
+                        && !storey_elevs.is_empty()
+                        && {
+                            let lo = storey_elevs
+                                .iter()
+                                .map(|(_, z)| *z)
+                                .fold(f64::INFINITY, f64::min);
+                            let hi = storey_elevs
+                                .iter()
+                                .map(|(_, z)| *z)
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            dim.elevation_m < lo - 2.5 || dim.elevation_m > hi + 2.5
+                        };
+                    if !drop_orphan {
+                        dimensions.push(dim);
+                    }
                 }
             }
             CAT_GRIDS => {
@@ -4228,6 +4477,32 @@ fn classify_fixture_with_category(
     if is_fire_equipment_label(&own_low, &own_he) || is_fire_equipment_label(&joined, &joined_he) {
         return "shelf".into();
     }
+    if own_low.contains("rangehood")
+        || own_low.contains("range hood")
+        || own_low.contains("cooker hood")
+        || joined.contains("rangehood")
+        || joined.contains("range hood")
+        || joined_he.contains("קולט אדים")
+    {
+        return "light".into();
+    }
+    if own_low.contains("flat screen")
+        || joined.contains("m_tv")
+        || (joined.contains("tv") && !joined.contains("console") && !joined.contains("stand") && !joined.contains("פינת"))
+    {
+        return "tv".into();
+    }
+    if own_low.contains("vase")
+        || own_low.contains("flower")
+        || own_low.contains("wine bottle")
+        || fam_low.contains("wine bottle")
+        || fam_low.contains("vase")
+    {
+        return "plant".into();
+    }
+    if own_low.contains("oven") || own_low.contains("microwave") || joined_he.contains("תנור") {
+        return "shelf".into();
+    }
     // Rugs must be detected before beds/tables (rugs frequently share height ~0.15 m with bbox area >= 3 m^2).
     if joined.contains("rug")
         || joined.contains("fu_rug")
@@ -4248,13 +4523,19 @@ fn classify_fixture_with_category(
     {
         return "washer".into();
     }
-    // Large kitchen casework assemblies must be detected before sink/stove parameter label matches.
-    if (cat_id == CAT_CASEWORK && w.max(d) >= 1.25)
-        || ((joined.contains("kitchen")
-            || joined_he.contains("מטבח")
-            || joined.contains("stove offset")
-            || joined.contains("sink offset"))
-            && w.max(d) >= 1.25)
+    // Large kitchen casework assemblies: NEVER classify tall wardrobes/closets (h_m >= 1.75 m)
+    // as kitchen counters, and require explicit kitchen tokens for low casework so bedroom
+    // dressers, nightstands, and bathroom vanities never get cooktop burners stamped on them.
+    if cat_id == CAT_CASEWORK && h_m >= 1.75 {
+        return "wardrobe".into();
+    }
+    if (joined.contains("kitchen")
+        || joined_he.contains("מטבח")
+        || joined.contains("stove offset")
+        || joined.contains("sink offset")
+        || joined.contains("island"))
+        && h_m < 1.50
+        && w.max(d) >= 1.10
     {
         return "kitchen_counter".into();
     }
@@ -4347,15 +4628,31 @@ fn classify_fixture_with_category(
                 || (w.max(d) >= 1.5 && h_m >= 1.2)
             {
                 "tank".into()
-            } else {
+            } else if joined.contains("toilet")
+                || joined.contains("wc")
+                || joined.contains("water closet")
+                || joined.contains("asla")
+                || joined_he.contains("אסל")
+                || joined_he.contains("שירותים")
+            {
                 "toilet".into()
+            } else if h_m >= 0.35 && w.max(d) <= 1.0 {
+                "basin".into()
+            } else {
+                "equipment".into()
             }
         }
         CAT_CASEWORK => {
-            if h_m >= 1.85 {
+            if h_m >= 1.75 {
                 "wardrobe".into()
-            } else {
+            } else if joined.contains("vanity") || joined.contains("basin") || joined_he.contains("כיור") {
+                "vanity_sink".into()
+            } else if joined.contains("tv") || joined.contains("media") || joined_he.contains("מזנון") {
+                "media_console".into()
+            } else if joined.contains("kitchen") || joined_he.contains("מטבח") || joined.contains("counter") {
                 "kitchen_counter".into()
+            } else {
+                "cabinet".into()
             }
         }
         CAT_FURNITURE | CAT_FURNITURE_SYSTEMS => {
@@ -6914,13 +7211,18 @@ fn resolve_element_storey(
     storey_names_by_id: &BTreeMap<String, String>,
     level_lookup_by_eid: &BTreeMap<u64, (String, f64)>,
 ) -> (String, f64) {
+    let z_ref = if matches!(kind, BimElementKind::Railing) && z1 > z0 + 0.5 {
+        z1 - 0.90
+    } else {
+        z0
+    };
     let mut ref_hits: Vec<(String, f64)> = Vec::new();
     for r in refs {
         if let Some((sid, lev)) = level_lookup_by_eid.get(r) {
             let valid = if matches!(kind, BimElementKind::Ceiling) {
-                (z0 - *lev) >= -0.5 && (z0 - *lev) <= 4.5
+                (z_ref - *lev) >= -0.5 && (z_ref - *lev) <= 4.5
             } else {
-                (z0 - *lev).abs() <= 1.65
+                (z_ref - *lev).abs() <= 1.65
             };
             if valid && !ref_hits.iter().any(|(s, _)| s == sid) {
                 ref_hits.push((sid.clone(), *lev));
@@ -6931,20 +7233,20 @@ fn resolve_element_storey(
         ref_hits
             .into_iter()
             .min_by(|a, b| {
-                (z0 - a.1)
+                (z_ref - a.1)
                     .abs()
-                    .partial_cmp(&(z0 - b.1).abs())
+                    .partial_cmp(&(z_ref - b.1).abs())
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
             .unwrap()
     } else {
-        // Fallback: highest storey whose elevation is <= z0 + 0.55 m (or lowest storey if below all).
+        // Fallback: highest storey whose elevation is <= z_ref + 0.55 m (or lowest storey if below all).
         storey_elevs
             .iter()
-            .filter(|(_, lz)| *lz <= z0 + 0.55)
+            .filter(|(_, lz)| *lz <= z_ref + 0.55)
             .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(s, l)| (s.clone(), *l))
-            .unwrap_or_else(|| nearest_storey(storey_elevs, z0))
+            .unwrap_or_else(|| nearest_storey(storey_elevs, z_ref))
     };
     if matches!(
         kind,

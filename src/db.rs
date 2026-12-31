@@ -511,11 +511,21 @@ pub fn classify_fixture_kind(family_name: &str, type_name: &str, category: &str)
         Some("desk".into())
     } else if s.contains("round") && s.contains("table") {
         Some("coffee_table_round".into())
+    } else if s.contains("flat screen") || s.contains("television") || (s.contains("tv") && !s.contains("media") && !s.contains("console") && !s.contains("stand")) {
+        Some("tv".into())
+    } else if s.contains("rangehood") || s.contains("range hood") || s.contains("cooker hood") || s.contains("extractor hood") || he.contains("קולט אדים") {
+        Some("light".into())
+    } else if s.contains("vase") || s.contains("flower") || s.contains("wine bottle") || s.contains("plant") || he.contains("עציץ") || he.contains("אגרטל") {
+        Some("plant".into())
+    } else if s.contains("oven") || s.contains("microwave") || he.contains("תנור") {
+        Some("shelf".into())
     } else if s.contains("tv") || s.contains("media") || he.contains("מזנון") {
         Some("media_console".into())
     } else if s.contains("stove")
-        || s.contains("range")
         || s.contains("cooktop")
+        || s.contains("hob")
+        || s.contains("gas range")
+        || s.contains("kitchen range")
         || he.contains("כיריים")
     {
         Some("stove".into())
