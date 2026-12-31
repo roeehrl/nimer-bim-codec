@@ -1832,6 +1832,8 @@ fn build_from_s1_headers(
                 } else {
                     (fdx, fdy)
                 };
+                let primary_low = primary_name.to_ascii_lowercase();
+                let fam_low = fam_name.as_deref().unwrap_or("").to_ascii_lowercase();
                 let fkind = if let Some(forced) = curtain_fixture_kind.take() {
                     forced
                 } else {
@@ -1851,7 +1853,7 @@ fn build_from_s1_headers(
                         || (joined_low.contains("1100") && joined_he.contains("ליטר"))
                         || (h.cat == CAT_PLUMBING && w <= 0.28 && d <= 0.28 && h_m <= 0.55)
                         || (h.cat == CAT_PLUMBING && w <= 0.35 && d <= 0.35 && h_m >= 2.10);
-                    if is_clutter {
+                    if is_clutter || is_parallel_array_wrapper(&primary_low, &fam_low) {
                         opaque_count += 1;
                         continue;
                     }
@@ -1874,6 +1876,20 @@ fn build_from_s1_headers(
                     "wardrobe" => {
                         rot_rad =
                             resolve_wardrobe_rotation_rad(rot_rad, [cx, cy], facing_xy, insert_xy);
+                    }
+                    "dining_table" => {
+                        if primary_low.contains("round") || fam_low.contains("round") {
+                            if let Some(diam_m) = parse_round_dining_diameter_m(
+                                &primary_name,
+                                fam_name.as_deref().unwrap_or(""),
+                            ) {
+                                if w > diam_m + 0.05 || d > diam_m + 0.05 {
+                                    w = diam_m;
+                                    d = diam_m;
+                                    geometry_adjusted = true;
+                                }
+                            }
+                        }
                     }
                     "bed_single" | "bed_double" | "bed" => {
                         let (bw, bd, brot, swapped) = resolve_bed_dims_and_rotation_rad(
@@ -1954,6 +1970,8 @@ fn build_from_s1_headers(
                     }
                     _ => {}
                 }
+                let rel_z = (fz0 - level_elev).max(0.0);
+                let fkind = reclassify_elevated_fixture(fkind, rel_z);
                 let mat = if matches!(fkind.as_str(), "column" | "beam") {
                     "concrete"
                 } else if matches!(fkind.as_str(), "facade_panel" | "mullion") {
@@ -1967,8 +1985,14 @@ fn build_from_s1_headers(
                 el.width_m = Some(w);
                 el.depth_m = Some(d);
                 el.height_m = Some(h_m);
-                el.sill_m = Some((fz0 - level_elev).max(0.0));
+                el.sill_m = Some(rel_z);
                 el.rotation_rad = Some(rot_rad);
+                if matches!(kind, BimElementKind::Fixture)
+                    && s2_placement.as_ref().and_then(|p| p.tight_bb_m).is_some()
+                {
+                    el.parameters
+                        .insert("has_tight_bb".into(), serde_json::json!(true));
+                }
                 if s2_placement.as_ref().is_some_and(|p| p.is_mirrored) {
                     el.parameters
                         .insert("is_mirrored".into(), serde_json::json!(true));
@@ -4052,6 +4076,88 @@ fn parse_opening_width_from_label_m(label: &str) -> Option<f64> {
     None
 }
 
+fn is_fire_equipment_label(low: &str, he: &str) -> bool {
+    low.contains("fhr")
+        || low.contains("fire hose")
+        || low.contains("hose reel")
+        || low.contains("fire cabinet")
+        || low.contains("hydrant")
+        || low.contains("extinguisher")
+        || he.contains("כיבוי")
+        || he.contains("גלגלון")
+        || he.contains("ע.כ.א")
+}
+
+fn is_parallel_array_wrapper(primary_low: &str, fam_low: &str) -> bool {
+    primary_low.contains("parallel ") || fam_low.contains("parallel ")
+}
+
+fn reclassify_elevated_fixture(fkind: String, rel_z: f64) -> String {
+    if rel_z >= 1.05 && matches!(fkind.as_str(), "desk" | "furniture") {
+        "shelf".into()
+    } else {
+        fkind
+    }
+}
+
+fn parse_round_dining_diameter_m(primary_name: &str, fam_name: &str) -> Option<f64> {
+    for raw in [primary_name, fam_name] {
+        let low = raw.to_ascii_lowercase();
+        let bytes = low.as_bytes();
+        if low.contains("diameter") || low.contains("diam") || low.contains("dia") {
+            let mut i = 0usize;
+            while i < bytes.len() {
+                if bytes[i].is_ascii_digit() {
+                    let start = i;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    let mut j = i;
+                    if j < bytes.len() && bytes[j] == b' ' {
+                        j += 1;
+                    }
+                    if low[j..].starts_with("mm") {
+                        let after = j + 2;
+                        if after == bytes.len() || !bytes[after].is_ascii_alphabetic() {
+                            if let Ok(mm) = low[start..i].parse::<f64>() {
+                                if (300.0..=3500.0).contains(&mm) {
+                                    return Some((mm / 1000.0).clamp(0.50, 2.60));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        // Shorthand type labels like "160di" (160 cm diameter).
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                if prev_ok && low[i..].starts_with("di") {
+                    let after = i + 2;
+                    if after == bytes.len() || !bytes[after].is_ascii_alphabetic() {
+                        if let Ok(cm) = low[start..i].parse::<f64>() {
+                            if (50.0..=260.0).contains(&cm) {
+                                return Some((cm / 100.0).clamp(0.50, 2.60));
+                            }
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn classify_fixture_with_category(
     lbls: &[String],
@@ -4070,8 +4176,16 @@ fn classify_fixture_with_category(
     if matches!(kind, BimElementKind::Beam) {
         return "beam".into();
     }
+    let primary_low = primary_name.to_ascii_lowercase();
+    let fam_low = fam_name.to_ascii_lowercase();
+    let own_low = format!("{primary_low} {fam_low}");
+    let own_he = format!("{primary_name} {fam_name}");
     let joined = lbls.join(" ").to_ascii_lowercase();
     let joined_he = lbls.join(" ");
+    // Fire hose reels / cabinets must be classified before plumbing's toilet fallback.
+    if is_fire_equipment_label(&own_low, &own_he) || is_fire_equipment_label(&joined, &joined_he) {
+        return "shelf".into();
+    }
     // Rugs must be detected before beds/tables (rugs frequently share height ~0.15 m with bbox area >= 3 m^2).
     if joined.contains("rug")
         || joined.contains("fu_rug")
@@ -4102,14 +4216,25 @@ fn classify_fixture_with_category(
     {
         return "kitchen_counter".into();
     }
-    if joined.contains("table - round")
-        || (joined.contains("round") && joined.contains("table"))
-        || (cat_id == CAT_FURNITURE
-            && h_m <= 0.48
-            && (w - d).abs() <= 0.18
-            && (0.55..=1.35).contains(&w))
+    // Prefer the element's own type/family labels before parent-concatenated labels so nested
+    // chairs inside dining tables and low 1-seater sofas are not hijacked as coffee tables.
+    if own_low.contains("chair")
+        || own_low.contains("stool")
+        || own_he.contains("כסא")
+        || own_he.contains("כיסא")
     {
-        return "coffee_table_round".into();
+        return "chair".into();
+    }
+    if own_low.contains("sofa")
+        || own_low.contains("couch")
+        || own_low.contains("armchair")
+        || own_he.contains("ספה")
+        || own_he.contains("כורס")
+    {
+        return "sofa".into();
+    }
+    if own_low.contains("dining") || own_he.contains("פינת אוכל") {
+        return "dining_table".into();
     }
     if joined.contains("sofa")
         || joined.contains("couch")
@@ -4122,8 +4247,20 @@ fn classify_fixture_with_category(
     {
         return "sofa".into();
     }
+    if !joined.contains("dining")
+        && (h_m <= 0.58 || joined.contains("coffee"))
+        && (joined.contains("table - round")
+            || (joined.contains("round") && joined.contains("table"))
+            || (cat_id == CAT_FURNITURE
+                && h_m <= 0.48
+                && (w - d).abs() <= 0.18
+                && (0.55..=1.35).contains(&w)))
+    {
+        return "coffee_table_round".into();
+    }
     if joined.contains("chair")
         || joined_he.contains("כסא")
+        || joined_he.contains("כיסא")
         || (cat_id == CAT_FURNITURE
             && (0.42..=0.68).contains(&w)
             && (0.42..=0.68).contains(&d)
@@ -4131,7 +4268,7 @@ fn classify_fixture_with_category(
     {
         return "chair".into();
     }
-    if joined.contains("parallel 45")
+    if joined.contains("parallel ")
         || joined.contains("dining")
         || (joined.contains("table") && h_m >= 0.55)
     {
@@ -7382,5 +7519,133 @@ mod hebrew_tests {
         assert!((wcx - 11.905).abs() < 1e-3);
         // local +Y rotated by wrot is (-sin, cos) == (+1, 0).
         assert!((-wrot.sin() - 1.0).abs() < 1e-6 && wrot.cos().abs() < 1e-6);
+    }
+
+    #[test]
+    fn fire_hose_reel_not_classified_as_toilet() {
+        let fk = classify_fixture_with_category(
+            &["ע.כ.א".into(), "FA_FHR".into(), "PF_FHR 01".into()],
+            "FA_FHR",
+            "ע.כ.א",
+            "OST_PlumbingFixtures",
+            CAT_PLUMBING,
+            0.80,
+            0.30,
+            1.00,
+            &BimElementKind::Fixture,
+        );
+        assert_eq!(fk, "shelf");
+        assert_ne!(fk, "toilet");
+
+        for (fam, typ) in [
+            ("FA_FHR", "ע.כ.א"),
+            ("Fire Hose Reel", "Type 1"),
+            ("Hose Reel", ""),
+            ("Fire Cabinet", ""),
+            ("Hydrant", ""),
+            ("Extinguisher", ""),
+            ("גלגלון כיבוי", ""),
+        ] {
+            assert_eq!(
+                classify_fixture_kind(fam, typ, "OST_PlumbingFixtures").as_deref(),
+                Some("shelf"),
+                "failed for {fam} / {typ}"
+            );
+        }
+    }
+
+    #[test]
+    fn dining_table_nested_chair_diameter_and_parallel_wrapper() {
+        // Chair nested inside FU_Dining Table - Round must stay "chair".
+        let chair = classify_fixture_with_category(
+            &[
+                "FU_Chair".into(),
+                "E2020200".into(),
+                "Chair".into(),
+                "FU_Dining Table - Round".into(),
+                "900mm Diameter".into(),
+            ],
+            "E2020200",
+            "Chair",
+            "OST_Furniture",
+            CAT_FURNITURE,
+            0.533,
+            0.533,
+            0.889,
+            &BimElementKind::Fixture,
+        );
+        assert_eq!(chair, "chair");
+
+        // Round dining table at dining height must be "dining_table", not "coffee_table_round".
+        let dt = classify_fixture_with_category(
+            &[
+                "FU_Dining Table - Round".into(),
+                "900mm Diameter".into(),
+                "1500mm Diameter".into(),
+            ],
+            "900mm Diameter",
+            "FU_Dining Table - Round",
+            "OST_Furniture",
+            CAT_FURNITURE,
+            1.729,
+            1.729,
+            0.889,
+            &BimElementKind::Fixture,
+        );
+        assert_eq!(dt, "dining_table");
+        assert_eq!(
+            parse_round_dining_diameter_m("FU_Dining Table - Round", "900mm Diameter"),
+            Some(0.90)
+        );
+        assert_eq!(
+            parse_round_dining_diameter_m("160di", "FU_Dining Table - Round"),
+            Some(1.60)
+        );
+
+        // Low non-dining round table remains "coffee_table_round".
+        let ct = classify_fixture_with_category(
+            &["Table - Round".into()],
+            "Table - Round",
+            "Table - Round",
+            "OST_Furniture",
+            CAT_FURNITURE,
+            1.018,
+            1.017,
+            0.320,
+            &BimElementKind::Fixture,
+        );
+        assert_eq!(ct, "coffee_table_round");
+
+        // Low square-ish 1-seater sofa must be "sofa", not "coffee_table_round".
+        let sofa = classify_fixture_with_category(
+            &["Sofa - 1 Seater".into()],
+            "Sofa - 1 Seater",
+            "Sofa - 1 Seater",
+            "OST_Furniture",
+            CAT_FURNITURE,
+            0.983,
+            0.918,
+            0.450,
+            &BimElementKind::Fixture,
+        );
+        assert_eq!(sofa, "sofa");
+
+        // Parallel array wrapper is skipped.
+        assert!(is_parallel_array_wrapper("parallel 45° 5/5", "chair"));
+        assert!(!is_parallel_array_wrapper("chair", "e2020200"));
+    }
+
+    #[test]
+    fn elevated_desk_and_furniture_reclassify_as_shelf() {
+        assert_eq!(reclassify_elevated_fixture("desk".into(), 1.05), "shelf");
+        assert_eq!(
+            reclassify_elevated_fixture("furniture".into(), 1.40),
+            "shelf"
+        );
+        assert_eq!(reclassify_elevated_fixture("desk".into(), 0.0), "desk");
+        assert_eq!(
+            reclassify_elevated_fixture("cabinet".into(), 1.50),
+            "cabinet"
+        );
     }
 }

@@ -539,6 +539,35 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
                                 el.parameters.insert("is_mamad".into(), im.clone());
                             }
                         }
+                        let prev_tight = prev
+                            .parameters
+                            .get("has_tight_bb")
+                            .and_then(|v| v.as_bool())
+                            == Some(true);
+                        let new_tight = el.parameters.get("has_tight_bb").and_then(|v| v.as_bool())
+                            == Some(true);
+                        let same_spot = matches!(
+                            (prev.line_xy.first(), el.line_xy.first()),
+                            (Some(a), Some(b)) if (a[0] - b[0]).hypot(a[1] - b[1]) <= 0.8
+                        );
+                        let prev_area = prev.width_m.unwrap_or(0.0) * prev.depth_m.unwrap_or(0.0);
+                        let new_area = el.width_m.unwrap_or(0.0) * el.depth_m.unwrap_or(0.0);
+                        if matches!(prev.kind, BimElementKind::Fixture)
+                            && prev_tight
+                            && !new_tight
+                            && same_spot
+                            && prev_area <= new_area + 1e-4
+                        {
+                            el.line_xy = prev.line_xy.clone();
+                            el.width_m = prev.width_m;
+                            el.depth_m = prev.depth_m;
+                            el.height_m = prev.height_m;
+                            el.sill_m = prev.sill_m;
+                            el.rotation_rad = prev.rotation_rad;
+                            el.grep = prev.grep.clone();
+                            el.parameters
+                                .insert("has_tight_bb".into(), serde_json::json!(true));
+                        }
                         elements[prev_idx] = el;
                         continue;
                     }
