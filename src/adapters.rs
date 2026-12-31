@@ -1163,6 +1163,9 @@ pub fn read_bim_bytes(raw: &[u8], file_ext_hint: &str) -> BimResult<CanonicalDoc
     // Deduplicate and clip overlapping axis-aligned room bounding boxes per storey.
     clip_overlapping_room_boxes(&mut elements);
 
+    // Anchor header-only plumbing fixtures whose accessibility clearance bbox was clamped without an insert point.
+    anchor_clamped_header_only_plumbing_to_walls(&mut elements);
+
     // Pre-compute wall opening void boxes so 3D wall GRreps include cutouts.
     let mut voids_by_host: BTreeMap<String, Vec<[f64; 6]>> = BTreeMap::new();
     for el in &elements {
@@ -1869,5 +1872,225 @@ pub fn clip_overlapping_room_boxes(elements: &mut Vec<BimElement>) {
             i += 1;
             keep
         });
+    }
+}
+
+/// Anchors clamped header-only plumbing fixtures (e.g., `Bath` with an accessibility-clearance
+/// bbox and no `insert_xy`) flush against the inner face of the closest parallel wall on the
+/// same storey, then strips the transient `unanchored_s1_bb_xy` parameter.
+pub fn anchor_clamped_header_only_plumbing_to_walls(elements: &mut [BimElement]) {
+    type WallSeg = ([f64; 2], [f64; 2], f64);
+    let mut walls_by_storey: BTreeMap<String, Vec<WallSeg>> = BTreeMap::new();
+    for el in elements.iter() {
+        if !matches!(el.kind, BimElementKind::Wall) || el.line_xy.len() < 2 {
+            continue;
+        }
+        let Some(sid) = el.storey_id.as_ref() else {
+            continue;
+        };
+        let th = el.thickness_m.unwrap_or(0.20).clamp(0.05, 1.0);
+        walls_by_storey
+            .entry(sid.clone())
+            .or_default()
+            .push((el.line_xy[0], el.line_xy[1], th));
+    }
+
+    for el in elements.iter_mut() {
+        let Some(raw_bb) = el.parameters.remove("unanchored_s1_bb_xy") else {
+            continue;
+        };
+        if !matches!(el.kind, BimElementKind::Fixture) {
+            continue;
+        }
+        let Some(arr) = raw_bb.as_array() else {
+            continue;
+        };
+        if arr.len() < 4 {
+            continue;
+        }
+        let (Some(bx0), Some(by0), Some(bx1), Some(by1)) = (
+            arr[0].as_f64(),
+            arr[1].as_f64(),
+            arr[2].as_f64(),
+            arr[3].as_f64(),
+        ) else {
+            continue;
+        };
+        let (Some(sid), Some(pos)) = (el.storey_id.as_ref(), el.line_xy.first()) else {
+            continue;
+        };
+        let Some(walls) = walls_by_storey.get(sid) else {
+            continue;
+        };
+        let d = el.depth_m.unwrap_or(0.75);
+        let rot = el.rotation_rad.unwrap_or(0.0);
+        let depth_along_y = rot.cos().abs() >= 0.707;
+        let cx = pos[0];
+        let cy = pos[1];
+        let half_w = el.width_m.unwrap_or(1.5) * 0.5;
+        let tol = 0.22;
+
+        if depth_along_y && (by1 - by0) > d + 0.20 {
+            let mut best_lo: Option<(f64, f64)> = None; // (dist, inner_y)
+            let mut best_hi: Option<(f64, f64)> = None;
+            for &(p0, p1, th) in walls {
+                if (p1[1] - p0[1]).abs() > 0.08 {
+                    continue;
+                }
+                let wx0 = p0[0].min(p1[0]);
+                let wx1 = p0[0].max(p1[0]);
+                if wx1 < cx - half_w - 0.15 || wx0 > cx + half_w + 0.15 {
+                    continue;
+                }
+                let wy = 0.5 * (p0[1] + p1[1]);
+                let face_lo = wy + 0.5 * th;
+                let dist_lo = (face_lo - by0).abs();
+                if dist_lo <= tol && best_lo.is_none_or(|b| dist_lo < b.0) {
+                    best_lo = Some((dist_lo, face_lo));
+                }
+                let face_hi = wy - 0.5 * th;
+                let dist_hi = (face_hi - by1).abs();
+                if dist_hi <= tol && best_hi.is_none_or(|b| dist_hi < b.0) {
+                    best_hi = Some((dist_hi, face_hi));
+                }
+            }
+            let new_cy = match (best_lo, best_hi) {
+                (Some((dl, fy)), Some((dh, _))) if dl <= dh => Some(fy + 0.5 * d),
+                (Some(_), Some((_, fy))) => Some(fy - 0.5 * d),
+                (Some((_, fy)), None) => Some(fy + 0.5 * d),
+                (None, Some((_, fy))) => Some(fy - 0.5 * d),
+                (None, None) => None,
+            };
+            if let Some(ncy) = new_cy {
+                el.line_xy[0][1] = ncy;
+                el.grep = None;
+            }
+        } else if !depth_along_y && (bx1 - bx0) > d + 0.20 {
+            let mut best_lo: Option<(f64, f64)> = None;
+            let mut best_hi: Option<(f64, f64)> = None;
+            for &(p0, p1, th) in walls {
+                if (p1[0] - p0[0]).abs() > 0.08 {
+                    continue;
+                }
+                let wy0 = p0[1].min(p1[1]);
+                let wy1 = p0[1].max(p1[1]);
+                if wy1 < cy - half_w - 0.15 || wy0 > cy + half_w + 0.15 {
+                    continue;
+                }
+                let wx = 0.5 * (p0[0] + p1[0]);
+                let face_lo = wx + 0.5 * th;
+                let dist_lo = (face_lo - bx0).abs();
+                if dist_lo <= tol && best_lo.is_none_or(|b| dist_lo < b.0) {
+                    best_lo = Some((dist_lo, face_lo));
+                }
+                let face_hi = wx - 0.5 * th;
+                let dist_hi = (face_hi - bx1).abs();
+                if dist_hi <= tol && best_hi.is_none_or(|b| dist_hi < b.0) {
+                    best_hi = Some((dist_hi, face_hi));
+                }
+            }
+            let new_cx = match (best_lo, best_hi) {
+                (Some((dl, fx)), Some((dh, _))) if dl <= dh => Some(fx + 0.5 * d),
+                (Some(_), Some((_, fx))) => Some(fx - 0.5 * d),
+                (Some((_, fx)), None) => Some(fx + 0.5 * d),
+                (None, Some((_, fx))) => Some(fx - 0.5 * d),
+                (None, None) => None,
+            };
+            if let Some(ncx) = new_cx {
+                el.line_xy[0][0] = ncx;
+                el.grep = None;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_only_bath_anchors_flush_to_parallel_wall() {
+        let wall = BimElement {
+            id: "w-south".into(),
+            element_id: 1,
+            unique_id: "w-1".into(),
+            kind: BimElementKind::Wall,
+            category: "OST_Walls".into(),
+            name: "W8".into(),
+            storey_id: Some("L1".into()),
+            family_symbol_id: None,
+            family_name: None,
+            type_name: None,
+            host_id: None,
+            structural_role: None,
+            is_external: false,
+            locked: false,
+            is_opaque: false,
+            original_blob_hex: None,
+            elevation_m: None,
+            height_m: Some(2.8),
+            thickness_m: Some(0.27),
+            width_m: None,
+            depth_m: None,
+            sill_m: None,
+            rotation_rad: None,
+            fixture_kind: None,
+            line_xy: vec![[11.349, 13.259], [13.366, 13.259]],
+            polygon_xy: Vec::new(),
+            holes_xy: Vec::new(),
+            layers: Vec::new(),
+            riser_count: None,
+            tread_depth_m: None,
+            parameters: BTreeMap::new(),
+            grep: None,
+        };
+        let mut bath_params = BTreeMap::new();
+        bath_params.insert(
+            "unanchored_s1_bb_xy".into(),
+            serde_json::json!([11.47, 13.394, 13.267, 14.824]),
+        );
+        let bath = BimElement {
+            id: "bath-1".into(),
+            element_id: 2,
+            unique_id: "b-2".into(),
+            kind: BimElementKind::Fixture,
+            category: "OST_PlumbingFixtures".into(),
+            name: "Bath".into(),
+            storey_id: Some("L1".into()),
+            family_symbol_id: None,
+            family_name: Some("Bath".into()),
+            type_name: Some("Bath".into()),
+            host_id: None,
+            structural_role: None,
+            is_external: false,
+            locked: false,
+            is_opaque: false,
+            original_blob_hex: None,
+            elevation_m: None,
+            height_m: Some(0.5),
+            thickness_m: None,
+            width_m: Some(1.797),
+            depth_m: Some(0.75),
+            sill_m: Some(0.0),
+            rotation_rad: Some(0.0),
+            fixture_kind: Some("bath".into()),
+            line_xy: vec![[12.3671, 14.1092]],
+            polygon_xy: Vec::new(),
+            holes_xy: Vec::new(),
+            layers: Vec::new(),
+            riser_count: None,
+            tread_depth_m: None,
+            parameters: bath_params,
+            grep: None,
+        };
+        let mut elements = vec![wall, bath];
+        anchor_clamped_header_only_plumbing_to_walls(&mut elements);
+        let anchored_bath = &elements[1];
+        assert!(!anchored_bath.parameters.contains_key("unanchored_s1_bb_xy"));
+        assert!(
+            (anchored_bath.line_xy[0][1] - (13.259 + 0.135 + 0.375)).abs() < 1e-4,
+            "expected bath cy ~ 13.769, got {}",
+            anchored_bath.line_xy[0][1]
+        );
     }
 }

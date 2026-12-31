@@ -1793,6 +1793,7 @@ fn build_from_s1_headers(
                     .unwrap_or_else(|| (fz1 - fz0).max(0.08))
                     .clamp(0.08, 8.0);
                 let mut rot_rad = hand_xy.map(|hv| hv[1].atan2(hv[0])).unwrap_or(0.0);
+                let mut geometry_adjusted = false;
                 let (mut w, mut d) = if let (Some(bw), Some(bd)) = (
                     inst_params
                         .as_ref()
@@ -1818,16 +1819,16 @@ fn build_from_s1_headers(
                             hv,
                         )
                         .unwrap_or_else(|| {
-                            if rot_rad.sin().abs() > 0.707 {
-                                (fdy, fdx)
-                            } else {
-                                (fdx, fdy)
-                            }
+                            let (rw, rd, adj) =
+                                recover_unrotated_dims_from_world_aabb(fdx, fdy, rot_rad);
+                            geometry_adjusted |= adj;
+                            (rw, rd)
                         })
-                    } else if rot_rad.sin().abs() > 0.707 {
-                        (fdy, fdx)
                     } else {
-                        (fdx, fdy)
+                        let (rw, rd, adj) =
+                            recover_unrotated_dims_from_world_aabb(fdx, fdy, rot_rad);
+                        geometry_adjusted |= adj;
+                        (rw, rd)
                     }
                 } else {
                     (fdx, fdy)
@@ -1853,7 +1854,7 @@ fn build_from_s1_headers(
                         || (joined_low.contains("1100") && joined_he.contains("ליטר"))
                         || (h.cat == CAT_PLUMBING && w <= 0.28 && d <= 0.28 && h_m <= 0.55)
                         || (h.cat == CAT_PLUMBING && w <= 0.35 && d <= 0.35 && h_m >= 2.10);
-                    if is_clutter || is_parallel_array_wrapper(&primary_low, &fam_low) {
+                    if is_clutter || is_parallel_array_wrapper(&primary_low, &fam_low, fdx, fdy) {
                         opaque_count += 1;
                         continue;
                     }
@@ -1869,7 +1870,7 @@ fn build_from_s1_headers(
                         &kind,
                     )
                 };
-                let mut geometry_adjusted = false;
+                let mut unanchored_s1_bb_xy: Option<[f64; 4]> = None;
                 // Align fixture pose/axes with nimer-geom local conventions and clamp
                 // embedded accessibility-clearance bboxes on plumbing families.
                 match fkind.as_str() {
@@ -1924,6 +1925,9 @@ fn build_from_s1_headers(
                             d = nd;
                             rot_rad = nrot;
                             geometry_adjusted |= adj;
+                            if adj && insert_xy.is_none() {
+                                unanchored_s1_bb_xy = Some([fx0, fy0, fx1, fy1]);
+                            }
                         }
                     }
                     "basin" | "sink" => {
@@ -1945,6 +1949,9 @@ fn build_from_s1_headers(
                             d = nd;
                             rot_rad = nrot;
                             geometry_adjusted |= adj;
+                            if adj && insert_xy.is_none() {
+                                unanchored_s1_bb_xy = Some([fx0, fy0, fx1, fy1]);
+                            }
                         }
                     }
                     "bath" => {
@@ -1966,6 +1973,9 @@ fn build_from_s1_headers(
                             d = nd;
                             rot_rad = nrot;
                             geometry_adjusted |= adj;
+                            if adj && insert_xy.is_none() {
+                                unanchored_s1_bb_xy = Some([fx0, fy0, fx1, fy1]);
+                            }
                         }
                     }
                     _ => {}
@@ -1992,6 +2002,10 @@ fn build_from_s1_headers(
                 {
                     el.parameters
                         .insert("has_tight_bb".into(), serde_json::json!(true));
+                }
+                if let Some(bb) = unanchored_s1_bb_xy {
+                    el.parameters
+                        .insert("unanchored_s1_bb_xy".into(), serde_json::json!(bb));
                 }
                 if s2_placement.as_ref().is_some_and(|p| p.is_mirrored) {
                     el.parameters
@@ -4088,8 +4102,36 @@ fn is_fire_equipment_label(low: &str, he: &str) -> bool {
         || he.contains("ע.כ.א")
 }
 
-fn is_parallel_array_wrapper(primary_low: &str, fam_low: &str) -> bool {
-    primary_low.contains("parallel ") || fam_low.contains("parallel ")
+fn is_parallel_array_wrapper(primary_low: &str, fam_low: &str, fdx: f64, fdy: f64) -> bool {
+    primary_low.contains("parallel ")
+        || fam_low.contains("parallel ")
+        || ((primary_low.contains("seating ") || fam_low.contains("seating "))
+            && fdx.min(fdy) > 0.95)
+}
+
+fn recover_unrotated_dims_from_world_aabb(fdx: f64, fdy: f64, rot_rad: f64) -> (f64, f64, bool) {
+    let c = rot_rad.cos().abs();
+    let s = rot_rad.sin().abs();
+    let k = c + s;
+    let det = c * c - s * s;
+    if k > 1.04 {
+        if (fdx - fdy).abs() <= 0.035 * fdx.max(fdy).max(0.1) {
+            let side = (0.5 * (fdx + fdy) / k).max(0.08);
+            return (side, side, true);
+        }
+        if det.abs() >= 0.25 {
+            let rw = (c * fdx - s * fdy) / det;
+            let rd = (c * fdy - s * fdx) / det;
+            if rw >= 0.12 && rd >= 0.12 {
+                return (rw, rd, true);
+            }
+        }
+    }
+    if s > 0.707 {
+        (fdy, fdx, false)
+    } else {
+        (fdx, fdy, false)
+    }
 }
 
 fn reclassify_elevated_fixture(fkind: String, rel_z: f64) -> String {
@@ -7630,9 +7672,36 @@ mod hebrew_tests {
         );
         assert_eq!(sofa, "sofa");
 
-        // Parallel array wrapper is skipped.
-        assert!(is_parallel_array_wrapper("parallel 45° 5/5", "chair"));
-        assert!(!is_parallel_array_wrapper("chair", "e2020200"));
+        // Parallel and multi-seat array wrappers are skipped.
+        assert!(is_parallel_array_wrapper(
+            "parallel 45° 5/5",
+            "chair",
+            0.55,
+            0.55
+        ));
+        assert!(is_parallel_array_wrapper(
+            "e2020200",
+            "seating 10-12",
+            1.30,
+            1.23
+        ));
+        assert!(!is_parallel_array_wrapper("chair", "e2020200", 0.53, 0.53));
+        assert!(!is_parallel_array_wrapper(
+            "sofa",
+            "seating 10-12",
+            0.85,
+            1.80
+        ));
+
+        // 30-degree rotated square chair AABB recovers true 0.5334 m side.
+        let (cw, cd, cadj) =
+            recover_unrotated_dims_from_world_aabb(0.7286, 0.7286, 30.0_f64.to_radians());
+        assert!(cadj);
+        assert!((cw - 0.5334).abs() < 0.002, "expected ~0.5334, got {cw}");
+        assert!((cd - 0.5334).abs() < 0.002, "expected ~0.5334, got {cd}");
+        let (aw, ad, aadj) = recover_unrotated_dims_from_world_aabb(0.80, 0.50, 0.0);
+        assert!(!aadj);
+        assert!((aw - 0.80).abs() < 1e-9 && (ad - 0.50).abs() < 1e-9);
     }
 
     #[test]
